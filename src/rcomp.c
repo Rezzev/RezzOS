@@ -138,7 +138,7 @@ static const char default_config[] =
 "\n"
 "[opacity]\n"
 "active = 1.0              # focused window\n"
-"inactive = 0.95           # unfocused normal/dialog/utility windows\n"
+"inactive = 1.0            # unfocused normal/dialog/utility windows (e.g. 0.92 to dim them)\n"
 "respect_property = true   # honour _NET_WM_WINDOW_OPACITY (transset etc.)\n"
 "transition_ms = 120       # smooth opacity changes, 0 = instant\n"
 "\n"
@@ -184,7 +184,7 @@ static void config_defaults(Config *c)
     c->bg[0] = 0x18 / 255.0; c->bg[1] = 0x18 / 255.0; c->bg[2] = 0x20 / 255.0;
     c->shadow = 1; c->sh_radius = 18; c->sh_dx = 0; c->sh_dy = 8;
     c->sh_opacity = 0.5;
-    c->op_active = 1.0; c->op_inactive = 0.95; c->op_transition_ms = 120;
+    c->op_active = 1.0; c->op_inactive = 1.0; c->op_transition_ms = 120;
     c->op_respect_prop = 1;
     c->fade = 1; c->fade_in_ms = 150; c->fade_out_ms = 120;
 }
@@ -504,6 +504,7 @@ typedef struct Win {
     int rule_shadow, rule_fade; /* from rules, -1 = unset */
     int wtype;
     int mapped, fading, destroyed, has_alpha;
+    int skip;                   /* InputOnly/overlay/selection window: stacking placeholder only */
     XRenderPictFormat *fmt;
     struct Win *next;           /* list is ordered bottom -> top */
 } Win;
@@ -584,10 +585,10 @@ static void append_win(Win *w)
 /* place w directly above `above` (None = bottom of the stack) */
 static void restack(Win *w, Window above)
 {
+    Win *a = above ? find_win(above) : NULL;
+    if (above && !a) return;        /* unknown sibling: keep the current position */
     unlink_win(w);
-    if (!above) { w->next = wins; wins = w; return; }
-    Win *a = find_win(above);
-    if (!a) { append_win(w); return; }
+    if (!a) { w->next = wins; wins = w; return; }
     w->next = a->next;
     a->next = w;
 }
@@ -634,6 +635,7 @@ static int shadow_on(const Win *w)
 /* mark the window (and its shadow) for repaint */
 static void damage_win(const Win *w)
 {
+    if (w->skip) return;
     int x1 = w->a.x, y1 = w->a.y;
     int x2 = x1 + win_w(w), y2 = y1 + win_h(w);
     if (shadow_on(w)) {
@@ -919,22 +921,39 @@ static void make_buffer(void)
 
 static void add_win(Window id)
 {
-    if (id == overlay || id == sel_win || find_win(id)) return;
+    if (find_win(id)) return;
 
     Win *w = calloc(1, sizeof *w);
     if (!w) return;
     w->id = id;
-    if (!XGetWindowAttributes(dpy, id, &w->a) || w->a.class == InputOnly) {
+    w->prop_opacity = w->rule_opacity = -1;
+    w->rule_shadow = w->rule_fade = -1;
+    w->wtype = T_UNKNOWN;
+
+    /*
+     * The overlay, our selection window and InputOnly windows are never
+     * painted, but they are root children and appear as `above` in
+     * ConfigureNotify. They must stay in the list, otherwise restacking
+     * relative to them puts windows at the wrong place.
+     */
+    if (id == overlay || id == sel_win) {
+        w->skip = 1;
+        append_win(w);
+        return;
+    }
+    if (!XGetWindowAttributes(dpy, id, &w->a)) {
         free(w);
+        return;
+    }
+    if (w->a.class == InputOnly) {
+        w->skip = 1;
+        append_win(w);
         return;
     }
     w->fmt = XRenderFindVisualFormat(dpy, w->a.visual);
     w->has_alpha = w->fmt && w->fmt->type == PictTypeDirect &&
                    w->fmt->direct.alphaMask;
     w->mapped = (w->a.map_state == IsViewable);
-    w->prop_opacity = w->rule_opacity = -1;
-    w->rule_shadow = w->rule_fade = -1;
-    w->wtype = T_UNKNOWN;
     w->damage = XDamageCreate(dpy, id, XDamageReportNonEmpty);
     XSelectInput(dpy, id, PropertyChangeMask);
     append_win(w);
@@ -1179,6 +1198,27 @@ static void on_signal(int sig)
     errno = saved;
 }
 
+/* rebuild the stacking order from the X server (safety net) */
+static void resync_stack(void)
+{
+    Window r, p, *ch = NULL;
+    unsigned int n = 0;
+    if (!XQueryTree(dpy, root, &r, &p, &ch, &n)) return;
+
+    Win *head = NULL, **tail = &head;
+    for (unsigned int i = 0; i < n; i++) {
+        Win *w = find_win(ch[i]);
+        if (!w) continue;
+        unlink_win(w);
+        *tail = w;
+        tail = &w->next;
+    }
+    if (ch) XFree(ch);
+    *tail = wins;       /* leftovers (fading ghosts of destroyed windows) go on top */
+    wins = head;
+    damage_all();
+}
+
 /* ===================================================================== */
 /*  Events                                                               */
 /* ===================================================================== */
@@ -1217,7 +1257,7 @@ static void handle_event(XEvent *ev)
         break;
 
     case MapNotify:
-        if ((w = find_win(ev->xmap.window))) {
+        if ((w = find_win(ev->xmap.window)) && !w->skip) {
             double start = w->fading ? w->cur : 0.0;
             XGetWindowAttributes(dpy, w->id, &w->a);
             w->mapped = 1;
@@ -1236,7 +1276,7 @@ static void handle_event(XEvent *ev)
         break;
 
     case UnmapNotify:
-        if ((w = find_win(ev->xunmap.window))) {
+        if ((w = find_win(ev->xunmap.window)) && !w->skip) {
             w->mapped = 0;
             if (w->pic && w->cur > 0 && fade_allowed(w) && cfg.fade_out_ms > 0) {
                 w->fading = 1;          /* keep the pixmap and fade it out */
@@ -1252,7 +1292,13 @@ static void handle_event(XEvent *ev)
 
     case ReparentNotify:
         if (ev->xreparent.parent == root) {
-            add_win(ev->xreparent.window);
+            if ((w = find_win(ev->xreparent.window))) {
+                unlink_win(w);          /* reparented windows go on top */
+                append_win(w);
+                if (visible(w)) damage_win(w);
+            } else {
+                add_win(ev->xreparent.window);
+            }
         } else if ((w = find_win(ev->xreparent.window))) {
             remove_win(w);
         }
@@ -1278,7 +1324,8 @@ static void handle_event(XEvent *ev)
             w->a.height = c->height;
             w->a.border_width = c->border_width;
             w->a.override_redirect = c->override_redirect;
-            restack(w, c->above);
+            if (c->above && !find_win(c->above)) resync_stack();
+            else restack(w, c->above);
             if (visible(w)) damage_win(w);
         }
         break;
@@ -1314,6 +1361,7 @@ static void handle_event(XEvent *ev)
             break;
         }
         if (!(w = find_win(id)) && !(w = find_win_by_client(id))) break;
+        if (w->skip) break;
         if (at == a_opacity) {
             w->prop_opacity = read_opacity(id);
             retarget(w);
