@@ -574,9 +574,3 @@ ls -la bzImage rootfs.cpio.gz disk.qcow2
 if [ -f "$REPO_DIR/rezzos.iso" ]; then
     ls -la rezzos.iso
 fi
-
-cat << 'EOF'
-
-Run in qemu:
-sudo ./start-gui.sh
-EOF
