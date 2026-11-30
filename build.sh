@@ -399,6 +399,14 @@ if [ -f "$REPO_DIR/src/rezzabout.c" ]; then
     fi
 fi
 
+if [ -f "$REPO_DIR/src/rtop.c" ]; then
+    log "Compiling rtop"
+    gcc -O2 -static "$REPO_DIR/src/rtop.c" \
+        -o "$ROOTFS_DIR/usr/bin/rtop"
+    chmod +x "$ROOTFS_DIR/usr/bin/rtop"
+fi
+
+
 
 step "Downloading rezz-utils and apk"
 REZZVIEW_URL="https://github.com/neko-qt/rezzview/releases/download/1.1.0/rezzview-musl"
@@ -407,13 +415,6 @@ if [ ! -f "$CACHE_DIR/rezzview-musl" ]; then
 fi
 cp -f "$CACHE_DIR/rezzview-musl" "$ROOTFS_DIR/usr/bin/rezzview"
 chmod +x "$ROOTFS_DIR/usr/bin/rezzview"
-
-REZZTOP_URL="https://github.com/neko-qt/rezztop/releases/download/1.1.0/rtop"
-if [ ! -f "$CACHE_DIR/rtop" ]; then
-    wget -q "$REZZTOP_URL" -O "$CACHE_DIR/rtop" || { echo "Failed to download rezztop"; exit 1; }
-fi
-cp -f "$CACHE_DIR/rtop" "$ROOTFS_DIR/usr/bin/rtop"
-chmod +x "$ROOTFS_DIR/usr/bin/rtop"
 
 APK_URL="https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/apk-tools-static-2.14.13-r0.apk"
 APK_FILE="$CACHE_DIR/apk-tools-static-2.14.13-r0.apk"
