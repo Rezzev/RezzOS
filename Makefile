@@ -6,7 +6,7 @@ PKG_CONFIG ?= pkg-config
 
 GTK_EXISTS := $(shell $(PKG_CONFIG) --exists gtk+-3.0 2>/dev/null && echo 1 || echo 0)
 
-STATIC_BINS = $(BINDIR)/setconsolefont $(BINDIR)/swap-offset
+STATIC_BINS = $(BINDIR)/setconsolefont $(BINDIR)/swap-offset $(BINDIR)/rtop
 GTK_BINS = $(BINDIR)/rezzconfig $(BINDIR)/rcomp $(BINDIR)/rezzinstall $(BINDIR)/rezzabout
 
 .PHONY: all static-tools gtk-tools install build clean
@@ -42,6 +42,10 @@ $(BINDIR)/rcomp: src/rcomp.c | $(BINDIR)
 
 $(BINDIR)/rezzinstall: src/rezzinstall.c | $(BINDIR)
 	$(CC) $(CFLAGS) $< $(shell $(PKG_CONFIG) --cflags --libs gtk+-3.0) -o $@
+	chmod +x $@
+
+$(BINDIR)/setconsolefont: src/rtop.c | $(BINDIR)
+	$(CC) -O2 -static $< -o $@
 	chmod +x $@
 
 $(BINDIR)/rezzabout: src/rezzabout.c | $(BINDIR)
