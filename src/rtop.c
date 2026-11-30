@@ -1,6 +1,6 @@
 /*
- * Интерактивный мини-top для Linux.
- * Сборка: gcc -O2 -Wall -Wextra -o top top.c
+ *  AUTHOR: https://github.com/neko-qt
+ * 
  */
 #define _GNU_SOURCE
 #include <stdio.h>
