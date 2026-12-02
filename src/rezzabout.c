@@ -16,9 +16,9 @@
 #include <gtk/gtk.h>
 
 /* ====================== EDIT THESE ====================== */
-#define RELEASE_VERSION "1.7.5 (2026-30-10)" /* Строка должна быть в кавычках */
+#define RELEASE_VERSION "1.7.6 (2026-7-12)" /* Строка должна быть в кавычках */
 #define TELEGRAM_URL    "https://t.me/Losk149" /* Добавьте вашу ссылку в кавычках */
-#define GITHUB_URL      "https://github.com/Rezzev/RezzOS" /* Добавьте вашу ссылку в кавычках */
+#define GITHUB_URL      "https://rezzev.github.io/RezzOS-web/" /* Добавьте вашу ссылку в кавычках */
 
 /* Optional: a browser to open links with (e.g. "/usr/bin/rezzbrowser" ).
  * Должен быть строкой в кавычках. Оставьте "", чтобы использовать браузер по умолчанию. */
