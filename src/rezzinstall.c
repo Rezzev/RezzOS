@@ -34,6 +34,7 @@ static const char backend_script[] =
 "    umount -f \"$TARGET_MOUNT/boot/efi\" 2>/dev/null || true\n"
 "    umount -f \"$TARGET_MOUNT/dev/pts\" 2>/dev/null || true\n"
 "    umount -f \"$TARGET_MOUNT/dev\" 2>/dev/null || true\n"
+"    umount -f \"$TARGET_MOUNT/sys/firmware/efi/efivars\" 2>/dev/null || true\n"
 "    umount -f \"$TARGET_MOUNT/sys\" 2>/dev/null || true\n"
 "    umount -f \"$TARGET_MOUNT/proc\" 2>/dev/null || true\n"
 "    umount -f \"$TARGET_MOUNT\" 2>/dev/null || true\n"
@@ -121,6 +122,27 @@ static const char backend_script[] =
 "    *)      SEP= ;;\n"
 "esac\n"
 "\n"
+"ESP_GUID=c12a7328-f81f-11d2-ba4b-00a0c93ec93b\n"
+"part_type() {\n"
+"    pt_t=$(blkid -o value -s PART_ENTRY_TYPE \"$1\" 2>/dev/null | tr 'A-Z' 'a-z')\n"
+"    if [ -z \"$pt_t\" ]; then\n"
+"        pt_d=$(echo \"$1\" | sed 's/[0-9]*$//; s/p$//')\n"
+"        pt_t=$(sfdisk -d \"$pt_d\" 2>/dev/null | awk -v d=\"$1\" '$1 == d { for (i = 1; i <= NF; i++) if ($i ~ /^type=/) { sub(\"type=\", \"\", $i); sub(\",\", \"\", $i); print tolower($i); exit } }')\n"
+"    fi\n"
+"    echo \"$pt_t\"\n"
+"}\n"
+"if [ \"$INSTALL_MODE\" = \"manual\" ]; then\n"
+"    if [ -n \"$MANUAL_DATA\" ] && [ \"$MANUAL_DATA\" != \"NONE\" ] && [ \"$MANUAL_DATA\" = \"$MANUAL_ROOT\" ]; then\n"
+"        die \"root and data partitions must be different\"\n"
+"    fi\n"
+"    for chk in \"$MANUAL_ROOT\" \"$MANUAL_DATA\"; do\n"
+"        [ -n \"$chk\" ] && [ \"$chk\" != \"NONE\" ] || continue\n"
+"        chk_t=$(part_type \"$chk\")\n"
+"        if [ \"$chk_t\" = \"$ESP_GUID\" ] || [ \"$chk_t\" = \"ef\" ]; then\n"
+"            die \"$chk is an EFI System Partition; refusing to format it\"\n"
+"        fi\n"
+"    done\n"
+"fi\n"
 "note \"[1/9] Unmounting anything currently using target devices\"\n"
 "if [ \"$INSTALL_MODE\" = \"auto\" ]; then\n"
 "    for mnt_pt in $(awk -v d=\"$CHOSEN_DISK\" 'index($1, d) == 1 {print $2}' /proc/mounts); do\n"
@@ -387,12 +409,29 @@ static const char backend_script[] =
 "    fi\n"
 "else\n"
 "    [ -d \"$TARGET_MOUNT/boot/efi\" ] || die \"EFI directory missing in target\"\n"
-"    if ! GOUT=$(chroot \"$TARGET_MOUNT\" grub-install --boot-directory=/boot --efi-directory=/boot/efi --target=x86_64-efi --removable --no-nvram 2>&1); then\n"
-"        echo \"$GOUT\" >&2; die \"grub-install (UEFI)\"\n"
+"    if [ \"$INSTALL_MODE\" = \"manual\" ]; then\n"
+"        # Dual-boot: never touch other systems' boot files. Back up the ESP and\n"
+"        # install GRUB into its own EFI/RezzOS directory (no --removable).\n"
+"        mkdir -p \"$TARGET_MOUNT/root/esp-backup\"\n"
+"        cp -a \"$TARGET_MOUNT/boot/efi/.\" \"$TARGET_MOUNT/root/esp-backup/\" 2>/dev/null || true\n"
+"        detail \"EFI partition backed up to /root/esp-backup\"\n"
+"        mount -t efivarfs efivarfs \"$TARGET_MOUNT/sys/firmware/efi/efivars\" 2>/dev/null || true\n"
+"        if ! GOUT=$(chroot \"$TARGET_MOUNT\" grub-install --boot-directory=/boot --efi-directory=/boot/efi --target=x86_64-efi --bootloader-id=RezzOS 2>&1); then\n"
+"            detail \"Could not create a firmware boot entry, installing without it\"\n"
+"            if ! GOUT=$(chroot \"$TARGET_MOUNT\" grub-install --boot-directory=/boot --efi-directory=/boot/efi --target=x86_64-efi --bootloader-id=RezzOS --no-nvram 2>&1); then\n"
+"                echo \"$GOUT\" >&2; die \"grub-install (UEFI)\"\n"
+"            fi\n"
+"            detail \"Add EFI/RezzOS/grubx64.efi to the firmware boot menu manually\"\n"
+"        fi\n"
+"    else\n"
+"        if ! GOUT=$(chroot \"$TARGET_MOUNT\" grub-install --boot-directory=/boot --efi-directory=/boot/efi --target=x86_64-efi --removable --no-nvram 2>&1); then\n"
+"            echo \"$GOUT\" >&2; die \"grub-install (UEFI)\"\n"
+"        fi\n"
 "    fi\n"
 "fi\n"
 "[ -n \"$GOUT\" ] && detail \"$GOUT\" || true\n"
 "\n"
+"umount \"$TARGET_MOUNT/sys/firmware/efi/efivars\" 2>/dev/null || true\n"
 "umount \"$TARGET_MOUNT/sys\" 2>/dev/null || true\n"
 "umount \"$TARGET_MOUNT/proc\" 2>/dev/null || true\n"
 "umount \"$TARGET_MOUNT/dev\" 2>/dev/null || true\n"
@@ -662,9 +701,45 @@ static void populate_disks(void) {
     g_free(prev_keep);
 }
 
+static void part_probe(const char *dev, gchar **fstype, gchar **label, guint64 *bytes) {
+    *fstype = NULL; *label = NULL; *bytes = 0;
+    const char *name = strrchr(dev, '/');
+    name = name ? name + 1 : dev;
+    gchar *p = g_strdup_printf("/sys/class/block/%s/size", name);
+    gchar *s = read_first_line(p);
+    g_free(p);
+    if (s) { *bytes = g_ascii_strtoull(s, NULL, 10) * 512; g_free(s); }
+    gchar *out = NULL;
+    gchar *argv[] = { (gchar *)"blkid", (gchar *)"-o", (gchar *)"export", (gchar *)dev, NULL };
+    if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+                     NULL, NULL, &out, NULL, NULL, NULL) && out) {
+        gchar **ls = g_strsplit(out, "\n", -1);
+        for (int i = 0; ls[i]; i++) {
+            if (g_str_has_prefix(ls[i], "TYPE=") && !*fstype) *fstype = g_strdup(ls[i] + 5);
+            else if (g_str_has_prefix(ls[i], "LABEL=") && !*label) *label = g_strdup(ls[i] + 6);
+        }
+        g_strfreev(ls);
+    }
+    g_free(out);
+}
+
+static gchar *part_describe(const char *dev) {
+    gchar *fs, *label;
+    guint64 bytes;
+    part_probe(dev, &fs, &label, &bytes);
+    gchar *sz = g_format_size(bytes);
+    gchar *res;
+    if (fs && label)  res = g_strdup_printf("%s — %s, %s, '%s'", dev, sz, fs, label);
+    else if (fs)      res = g_strdup_printf("%s — %s, %s", dev, sz, fs);
+    else              res = g_strdup_printf("%s — %s, (нет файловой системы)", dev, sz);
+    g_free(sz); g_free(fs); g_free(label);
+    return res;
+}
+
 static void populate_partitions(GtkComboBoxText *combo, gboolean include_none) {
     gtk_combo_box_text_remove_all(combo);
     if (include_none) gtk_combo_box_text_append(combo, "NONE", "(Не использовать)");
+    else gtk_combo_box_text_append(combo, "UNSET", "(выберите раздел)");
     
     FILE *fp = fopen("/proc/partitions", "r");
     if (!fp) return;
@@ -680,7 +755,9 @@ static void populate_partitions(GtkComboBoxText *combo, gboolean include_none) {
             snprintf(sys_path, sizeof(sys_path), "/sys/class/block/%s/partition", name);
             if (g_file_test(sys_path, G_FILE_TEST_EXISTS)) {
                 char dev[80]; snprintf(dev, sizeof(dev), "/dev/%s", name);
-                gtk_combo_box_text_append(combo, dev, dev);
+                gchar *lbl = part_describe(dev);
+                gtk_combo_box_text_append(combo, dev, lbl);
+                g_free(lbl);
             }
         }
     }
@@ -1070,6 +1147,23 @@ static void refresh_summary(void) {
         "<b>Keyboard:</b> %s\n"
         "<b>Console font:</b> %s",
         disk_desc, data_desc, hostname, username, kb_options[kb_idx].label, font_options[font_idx].label);
+    if (mode == 1) {
+        GString *gs = g_string_new(text);
+        gchar *rd = manual_root ? part_describe(manual_root) : g_strdup("-");
+        gchar *rde = g_markup_escape_text(rd, -1);
+        g_string_append_printf(gs, "\n\n<b>Будет ОТФОРМАТИРОВАНО:</b>\n  /  →  %s", rde);
+        g_free(rd); g_free(rde);
+        if (manual_data && g_strcmp0(manual_data, "NONE") != 0) {
+            gchar *dd = part_describe(manual_data);
+            gchar *dde = g_markup_escape_text(dd, -1);
+            g_string_append_printf(gs, "\n  /mnt/disk  →  %s", dde);
+            g_free(dd); g_free(dde);
+        }
+        g_string_append(gs, "\n\n<b>Не затрагивается:</b> все остальные разделы и загрузчики других систем "
+                            "(копия EFI-раздела сохраняется в /root/esp-backup).");
+        g_free(text);
+        text = g_string_free(gs, FALSE);
+    }
     gtk_label_set_markup(GTK_LABEL(summary_label), text);
     g_free(text); g_free(data_desc); g_free(disk_desc);
 }
@@ -1097,6 +1191,11 @@ static gboolean validate_page(int page) {
             const gchar *r = gtk_combo_box_get_active_id(GTK_COMBO_BOX(root_part_combo));
             if (!r || !g_str_has_prefix(r, "/dev/")) {
                 show_message(GTK_MESSAGE_ERROR, "Выберите раздел для RezzOS.");
+                return FALSE;
+            }
+            const gchar *dd = gtk_combo_box_get_active_id(GTK_COMBO_BOX(data_part_combo));
+            if (dd && g_strcmp0(dd, "NONE") != 0 && g_strcmp0(dd, r) == 0) {
+                show_message(GTK_MESSAGE_ERROR, "Раздел данных не может совпадать с корневым разделом.");
                 return FALSE;
             }
         }
@@ -1135,7 +1234,29 @@ static void show_page(int page) {
 
 static void on_back_clicked(GtkButton *b, gpointer d) { if (current_page > 0 && !install_done) show_page(current_page - 1); }
 static void on_next_clicked(GtkButton *b, gpointer d) { if (!validate_page(current_page) && current_page < N_PAGES - 1) return; if (current_page < N_PAGES - 1) show_page(current_page + 1); }
-static void on_install_clicked(GtkButton *b, gpointer d) { if (install_done) return; show_page(N_PAGES - 1); start_installation(); }
+static gboolean confirm_manual_format(void) {
+    if (gtk_combo_box_get_active(GTK_COMBO_BOX(part_mode_combo)) != 1) return TRUE;
+    const gchar *root = gtk_combo_box_get_active_id(GTK_COMBO_BOX(root_part_combo));
+    const gchar *data = gtk_combo_box_get_active_id(GTK_COMBO_BOX(data_part_combo));
+    gchar *rd = root ? part_describe(root) : g_strdup("?");
+    gchar *dd = (data && g_strcmp0(data, "NONE") != 0) ? part_describe(data) : NULL;
+    GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(window), GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_YES_NO,
+        "Эти разделы будут ОТФОРМАТИРОВАНЫ, все данные на них будут потеряны:\n\n  /  :  %s%s%s\n\n"
+        "Убедитесь, что это не раздел другой системы (например NixOS) и не EFI-раздел.\nПродолжить?",
+        rd, dd ? "\n  /mnt/disk  :  " : "", dd ? dd : "");
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_NO);
+    gint r = gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+    g_free(rd); g_free(dd);
+    return r == GTK_RESPONSE_YES;
+}
+
+static void on_install_clicked(GtkButton *b, gpointer d) {
+    if (install_done) return;
+    if (!confirm_manual_format()) return;
+    show_page(N_PAGES - 1);
+    start_installation();
+}
 
 static void on_reboot_clicked(GtkButton *b, gpointer d) {
     if (!install_done || !install_ok) return;
