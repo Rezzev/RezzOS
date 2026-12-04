@@ -303,7 +303,7 @@ if [ -f sbin/apk.static ]; then
     fakeroot ./sbin/apk.static --root "$ROOTFS_DIR" -X http://dl-cdn.alpinelinux.org/alpine/v3.20/main -X http://dl-cdn.alpinelinux.org/alpine/v3.20/community --allow-untrusted update
 
     # 3. Устанавливаем нужные пакеты (флаг --initdb здесь уже не нужен, база создана)
-    fakeroot ./sbin/apk.static --root "$ROOTFS_DIR" -X http://dl-cdn.alpinelinux.org/alpine/v3.20/main -X http://dl-cdn.alpinelinux.org/alpine/v3.20/community --allow-untrusted --no-scripts add scrot st helix rofi zenity menu-cache gvfs mesa-dri-gallium gtk+3.0 gcc
+    fakeroot ./sbin/apk.static --root "$ROOTFS_DIR" -X http://dl-cdn.alpinelinux.org/alpine/v3.20/main -X http://dl-cdn.alpinelinux.org/alpine/v3.20/community --allow-untrusted --no-scripts add scrot helix rofi zenity menu-cache gvfs mesa-dri-gallium gtk+3.0 gcc
 fi
 
 # Restore custom busybox and remove conflicting Alpine busybox symlinks for runit
@@ -404,6 +404,15 @@ if [ -f "$REPO_DIR/src/rtop.c" ]; then
     gcc -O2 -static "$REPO_DIR/src/rtop.c" \
         -o "$ROOTFS_DIR/usr/bin/rtop"
     chmod +x "$ROOTFS_DIR/usr/bin/rtop"
+fi
+
+if [ -f "$REPO_DIR/src/rterm.c" ]; then
+    log "Compiling rterm"
+    gcc -Wall -Wextra -O2 -s \
+        "$REPO_DIR/src/rterm.c" \
+        -o "$ROOTFS_DIR/usr/bin/rterm" \
+        $(pkg-config --cflags --libs x11 xft)
+    chmod +x "$ROOTFS_DIR/usr/bin/rterm"
 fi
 
 
