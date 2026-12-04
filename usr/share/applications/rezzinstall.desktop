@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Installer-RezzOS
+Exec=/usr/bin/rezzinstall
+Terminal=false
+Categories=Utility;
