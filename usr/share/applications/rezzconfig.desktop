@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=System-configuration
+Exec=/usr/bin/rezzconfig
+Terminal=false
+Categories=Utility;
