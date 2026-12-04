@@ -4,8 +4,10 @@ export TERM="${TERM:-xterm-256color}"
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 export LD_LIBRARY_PATH=/lib:/usr/lib
 export INPUTRC=/etc/inputrc
-export EDITOR=nano
+export EDITOR=hx
+export VISUAL=hx
 export PAGER=less
+export TERMINAL=/usr/bin/rterm
 
 # TTY Line Discipline: set word erase to Ctrl+Backspace (^H)
 if [ -t 0 ]; then
