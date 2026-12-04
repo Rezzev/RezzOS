@@ -1,17 +1,8 @@
 /*
- * rterm — минимальный терминал для X11 (Xlib + Xft), ~700 строк, без лишних зависимостей.
+ * rterm — минимальный терминал для X11 (Xlib + Xft), без лишних зависимостей.
  *
- * Сборка:
+ * Сборка (Linux, glibc/musl):
  *   cc -O2 -s -o rterm rterm.c $(pkg-config --cflags --libs x11 xft) -lutil
- * Зависимости (Debian/Ubuntu): libx11-dev libxft-dev
- *
- * Запуск:   ./rterm            — оболочка из конфига / $SHELL
- *           ./rterm -e htop    — запустить команду
- *
- * Конфиг:   ~/.config/rterm/rterm.conf (создаётся при первом запуске)
- *
- * Мышь: выделение — ЛКМ, вставка — СКМ / Shift+Insert / Ctrl+Shift+V,
- *       копирование в CLIPBOARD — Ctrl+Shift+C.
  */
 #define _GNU_SOURCE
 #include <X11/Xatom.h>
@@ -51,13 +42,19 @@
 typedef struct { uint32_t c, fg, bg; uint8_t a; } Cell;
 enum { A_BOLD = 1, A_UL = 2, A_REV = 4 };
 
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
 /* ───────────────────────────── конфигурация ───────────────────────────── */
 
 static struct {
     char font[128], shell[128], title[64];
-    int cols, rows, pad;
+    int cols, rows, pad, scrollback;
     uint32_t fg, bg, cursor, pal[256];
-} cfg = { "monospace:size=11", "", "rterm", 100, 30, 4, 0xc5c8c6, 0x1d1f21, 0xf0c674, {0} };
+} cfg = {
+    .font = "monospace:size=11", .title = "rterm",
+    .cols = 100, .rows = 30, .pad = 4, .scrollback = 2000,
+    .fg = 0xc5c8c6, .bg = 0x1d1f21, .cursor = 0xf0c674,
+};
 
 static const uint32_t base16[16] = {
     0x282a2e, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6,
@@ -88,11 +85,14 @@ static void write_default(FILE *f) {
         "columns = %d\n"
         "rows = %d\n"
         "padding = %d\n\n"
+        "# Строк истории прокрутки (0 = выключить)\n"
+        "scrollback = %d\n\n"
         "foreground = #%06x\n"
         "background = #%06x\n"
         "cursor = #%06x\n\n"
         "# Палитра: 0-7 обычные, 8-15 яркие\n",
-        cfg.font, cfg.title, cfg.cols, cfg.rows, cfg.pad, cfg.fg, cfg.bg, cfg.cursor);
+        cfg.font, cfg.title, cfg.cols, cfg.rows, cfg.pad, cfg.scrollback,
+        cfg.fg, cfg.bg, cfg.cursor);
     for (int i = 0; i < 16; i++) fprintf(f, "color%d = #%06x\n", i, base16[i]);
 }
 
@@ -107,7 +107,7 @@ static int parse_color(const char *s, uint32_t *out) {
     if (*s == '#') s++;
     char *e;
     unsigned long v = strtoul(s, &e, 16);
-    if (e - s != 6 || *e) return 0;
+    if (e - s != 6 || (*e && !isspace((unsigned char)*e))) return 0;
     *out = (uint32_t)v;
     return 1;
 }
@@ -145,10 +145,12 @@ static void load_config(void) {
         else if (!strcmp(k, "columns")) cfg.cols = atoi(v) > 0 ? atoi(v) : cfg.cols;
         else if (!strcmp(k, "rows")) cfg.rows = atoi(v) > 0 ? atoi(v) : cfg.rows;
         else if (!strcmp(k, "padding")) cfg.pad = atoi(v) >= 0 ? atoi(v) : cfg.pad;
+        else if (!strcmp(k, "scrollback")) cfg.scrollback = clampi(atoi(v), 0, 100000);
         else if (!strcmp(k, "foreground") && parse_color(v, &c)) cfg.fg = c;
         else if (!strcmp(k, "background") && parse_color(v, &c)) cfg.bg = c;
         else if (!strcmp(k, "cursor") && parse_color(v, &c)) cfg.cursor = c;
-        else if (!strncmp(k, "color", 5) && (n = atoi(k + 5)) >= 0 && n < 256 && parse_color(v, &c))
+        else if (!strncmp(k, "color", 5) && isdigit((unsigned char)k[5]) &&
+                 (n = atoi(k + 5)) >= 0 && n < 256 && parse_color(v, &c))
             cfg.pal[n] = c;
     }
     fclose(f);
@@ -158,10 +160,15 @@ static void load_config(void) {
 
 static Cell *scr, *main_buf, *alt_buf;
 static int cols, rows, cx, cy, top, bot, scx, scy, acx, acy;
-static int wrap_pending, cursor_vis = 1, alt, appcur, bracket;
+static int wrap_pending, cursor_vis = 1, alt, appcur, bracket, autowrap = 1, gfx;
 static uint32_t cur_fg = DEF, cur_bg = DEF;
 static uint8_t cur_a;
 static int pty = -1;
+static int dirty, sb_off, sel_on, focused = 1;
+
+/* история прокрутки: кольцо строк, пустой хвост каждой строки обрезан */
+static Cell **hist;
+static int *hlen, hmax, hcount, hhead;
 
 static void ptywrite(const char *s, int n) {
     while (n > 0) {
@@ -170,6 +177,44 @@ static void ptywrite(const char *s, int n) {
         s += w;
         n -= (int)w;
     }
+}
+
+/* ввод пользователя: возвращает вид к «живому» экрану */
+static void kput(const char *s, int n) {
+    if (sb_off) { sb_off = 0; dirty = 1; }
+    ptywrite(s, n);
+}
+
+static int hist_idx(int k) { return ((hhead - hcount + k) % hmax + hmax) % hmax; }
+
+static void hist_push(const Cell *row, int n) {
+    if (!hmax) return;
+    while (n > 0 && row[n - 1].c == ' ' && row[n - 1].bg == DEF && !(row[n - 1].a & (A_REV | A_UL))) n--;
+    int i = hhead;
+    if (hcount == hmax) free(hist[i]);
+    else hcount++;
+    hist[i] = n ? malloc((size_t)n * sizeof(Cell)) : NULL;
+    if (hist[i]) memcpy(hist[i], row, (size_t)n * sizeof(Cell));
+    else n = 0;
+    hlen[i] = n;
+    hhead = (hhead + 1) % hmax;
+    if (sb_off > 0 && sb_off < hcount) sb_off++; /* вид не «уплывает» при новом выводе */
+}
+
+static void hist_clear(void) {
+    for (int i = 0; i < hmax; i++) { free(hist[i]); hist[i] = NULL; hlen[i] = 0; }
+    hcount = hhead = sb_off = 0;
+    dirty = 1;
+}
+
+static Cell vcell(int x, int y) {
+    static const Cell empty = {' ', DEF, DEF, 0};
+    int v = y - sb_off;
+    if (v >= 0) return scr[v * cols + x];
+    int k = hcount + v;
+    if (k < 0) return empty;
+    int i = hist_idx(k);
+    return (hist[i] && x < hlen[i]) ? hist[i][x] : empty;
 }
 
 static Cell blank(void) { return (Cell){' ', DEF, cur_bg, 0}; }
@@ -182,6 +227,8 @@ static void fill(int a, int b) {
 static void scroll_up(int n) {
     if (n > bot - top + 1) n = bot - top + 1;
     if (n <= 0) return;
+    if (!alt && top == 0)
+        for (int i = 0; i < n; i++) hist_push(&scr[i * cols], cols);
     memmove(&scr[top * cols], &scr[(top + n) * cols], (size_t)(bot - top + 1 - n) * cols * sizeof(Cell));
     fill((bot - n + 1) * cols, (bot + 1) * cols);
 }
@@ -199,15 +246,25 @@ static void newline(void) {
     else if (cy < rows - 1) cy++;
 }
 
+/* DEC Special Graphics (ESC ( 0): символы 0x60..0x7e → рамки */
+static const uint32_t gfxmap[31] = {
+    0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0, 0x00B1,
+    0x2424, 0x240B, 0x2518, 0x2510, 0x250C, 0x2514, 0x253C, 0x23BA,
+    0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534, 0x252C,
+    0x2502, 0x2264, 0x2265, 0x03C0, 0x2260, 0x00A3, 0x00B7,
+};
+
 static void put(uint32_t ch) {
+    if (gfx && ch >= 0x60 && ch <= 0x7e) ch = gfxmap[ch - 0x60];
     if (wrap_pending) { cx = 0; newline(); }
     scr[cy * cols + cx] = (Cell){ch, cur_fg, cur_bg, cur_a};
-    if (cx == cols - 1) wrap_pending = 1;
+    if (cx == cols - 1) { if (autowrap) wrap_pending = 1; }
     else cx++;
 }
 
 static void setalt(int on, int save) {
     if (on == alt) return;
+    sb_off = 0;
     if (on) {
         if (save) { acx = cx; acy = cy; }
         scr = alt_buf;
@@ -218,24 +275,25 @@ static void setalt(int on, int save) {
         scr = main_buf;
         alt = 0;
         top = 0; bot = rows - 1;
-        if (save) { cx = acx; cy = acy; }
+        if (save) { cx = clampi(acx, 0, cols - 1); cy = clampi(acy, 0, rows - 1); }
     }
     wrap_pending = 0;
+    dirty = 1;
 }
 
 static void reset_term(void) {
     cur_fg = cur_bg = DEF; cur_a = 0;
     top = 0; bot = rows - 1; cx = cy = 0;
-    wrap_pending = 0; cursor_vis = 1; appcur = 0; bracket = 0;
+    wrap_pending = 0; cursor_vis = 1; appcur = 0; bracket = 0; autowrap = 1; gfx = 0;
     setalt(0, 0);
     fill(0, rows * cols);
 }
 
 /* ───────────────────────────── парсер эскейп-последовательностей ───────────────────────────── */
 
-enum { S_G, S_ESC, S_CSI, S_OSC, S_OSCE, S_SKIP };
+enum { S_G, S_ESC, S_CSI, S_OSC, S_OSCE, S_SKIP, S_CS };
 static int st = S_G;
-static int par[16], np, cur, have, priv, inter;
+static int par[16], np, cur, have, priv, inter, cs_target;
 static char osc[256];
 static int osclen;
 static uint32_t u_cp;
@@ -276,13 +334,12 @@ static void sgr(void) {
     }
 }
 
-static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
-
 static void modes(int on) {
     for (int i = 0; i < np; i++) {
         if (priv != '?') continue;
         switch (par[i]) {
         case 1: appcur = on; break;
+        case 7: autowrap = on; break;
         case 25: cursor_vis = on; break;
         case 47: case 1047: setalt(on, 0); break;
         case 1049: setalt(on, 1); break;
@@ -293,10 +350,13 @@ static void modes(int on) {
 
 static void csi(unsigned char f) {
     if (inter) return;
+    /* приватные последовательности (CSI > m, CSI ? u и т.п.) не должны выполняться как обычные */
+    if (priv && f != 'h' && f != 'l') return;
 #define P(i, d) ((i) < np && par[i] > 0 ? par[i] : (d))
     int n = P(0, 1);
     char buf[32];
-    wrap_pending = 0;
+    /* отложенный перенос строки сбрасывается только командами, двигающими курсор */
+    if (!strchr("mhlnscJKX", f)) wrap_pending = 0;
     switch (f) {
     case 'A': cy = clampi(cy - n, 0, rows - 1); break;
     case 'B': case 'e': cy = clampi(cy + n, 0, rows - 1); break;
@@ -311,7 +371,8 @@ static void csi(unsigned char f) {
         int m = np ? par[0] : 0;
         if (m == 0) fill(cy * cols + cx, rows * cols);
         else if (m == 1) fill(0, cy * cols + cx + 1);
-        else fill(0, rows * cols);
+        else if (m == 2) fill(0, rows * cols);
+        else if (m == 3) hist_clear();
         break;
     }
     case 'K': {
@@ -350,13 +411,15 @@ static void csi(unsigned char f) {
         break;
     }
     case 's': scx = cx; scy = cy; break;
-    case 'u': cx = scx; cy = scy; break;
+    case 'u': cx = clampi(scx, 0, cols - 1); cy = clampi(scy, 0, rows - 1); break;
     case 'n':
-        if (np && par[0] == 6) { snprintf(buf, sizeof buf, "\033[%d;%dR", cy + 1, cx + 1); ptywrite(buf, strlen(buf)); }
+        if (np && par[0] == 5) ptywrite("\033[0n", 4);
+        else if (np && par[0] == 6) {
+            snprintf(buf, sizeof buf, "\033[%d;%dR", cy + 1, cx + 1);
+            ptywrite(buf, (int)strlen(buf));
+        }
         break;
-    case 'c':
-        if (!priv) ptywrite("\033[?6c", 5);
-        break;
+    case 'c': ptywrite("\033[?6c", 5); break;
     }
 #undef P
 }
@@ -375,12 +438,14 @@ static void esc(unsigned char b) {
     switch (b) {
     case '[': st = S_CSI; np = cur = have = priv = inter = 0; return;
     case ']': st = S_OSC; osclen = 0; return;
-    case '(': case ')': case '*': case '+': case '#': st = S_SKIP; return;
-    case 'M': if (cy == top) scroll_down(1); else if (cy > 0) cy--; break;
+    case '(': st = S_CS; cs_target = 0; return;
+    case ')': case '*': case '+': st = S_CS; cs_target = 1; return;
+    case '#': case '%': st = S_SKIP; return;
+    case 'M': wrap_pending = 0; if (cy == top) scroll_down(1); else if (cy > 0) cy--; break;
     case 'D': newline(); break;
     case 'E': cx = 0; newline(); break;
     case '7': scx = cx; scy = cy; break;
-    case '8': cx = scx; cy = scy; break;
+    case '8': wrap_pending = 0; cx = clampi(scx, 0, cols - 1); cy = clampi(scy, 0, rows - 1); break;
     case 'c': reset_term(); break;
     }
 }
@@ -399,6 +464,7 @@ static void feed(unsigned char b) {
         return;
     case S_OSCE: osc_end(); st = S_G; return;
     case S_SKIP: st = S_G; return;
+    case S_CS: if (cs_target == 0) gfx = (b == '0'); st = S_G; return;
     case S_ESC: esc(b); return;
     case S_CSI:
         if (b == 27) { st = S_ESC; return; }
@@ -434,13 +500,13 @@ static XftFont *font, *fbold;
 static XftDraw *xd;
 static Pixmap pix;
 static GC gc;
-static int cw, chh, winw, winh, depth, dirty;
+static int cw, chh, winw, winh, depth;
 static XIM xim;
 static XIC xic;
 static Atom a_utf8, a_clip, a_targets, a_paste, a_wmdel;
 
 /* выделение */
-static int sel_on, sel_drag, sax, say, sbx, sby;
+static int sel_drag, sax, say, sbx, sby;
 static char *seltext;
 
 static void getcol(uint32_t rgb, XftColor *c) {
@@ -467,19 +533,27 @@ static void draw(void) {
     XftDrawRect(xd, &bg, 0, 0, winw, winh);
     for (int y = 0; y < rows; y++) {
         for (int x = 0; x < cols; x++) {
-            Cell *c = &scr[y * cols + x];
-            uint32_t f = c->fg == DEF ? cfg.fg : c->fg, b = c->bg == DEF ? cfg.bg : c->bg, t;
-            if (c->a & A_REV) { t = f; f = b; b = t; }
+            Cell c = vcell(x, y);
+            uint32_t f = c.fg == DEF ? cfg.fg : c.fg, b = c.bg == DEF ? cfg.bg : c.bg, t;
+            if (c.a & A_REV) { t = f; f = b; b = t; }
             if (insel(x, y)) { t = f; f = b; b = t; }
-            if (cursor_vis && x == cx && y == cy) { b = cfg.cursor; f = cfg.bg; }
+            int here = cursor_vis && !sb_off && x == cx && y == cy;
+            if (here && focused) { b = cfg.cursor; f = cfg.bg; }
             int px = cfg.pad + x * cw, py = cfg.pad + y * chh;
             if (b != cfg.bg) { getcol(b, &bg); XftDrawRect(xd, &bg, px, py, cw, chh); }
-            if (c->c != ' ' && c->c) {
+            if (c.c != ' ' && c.c) {
                 getcol(f, &fg);
-                FcChar32 ch = c->c;
-                XftDrawString32(xd, &fg, (c->a & A_BOLD) ? fbold : font, px, py + font->ascent, &ch, 1);
+                FcChar32 chr = c.c;
+                XftDrawString32(xd, &fg, (c.a & A_BOLD) ? fbold : font, px, py + font->ascent, &chr, 1);
             }
-            if (c->a & A_UL) { getcol(f, &fg); XftDrawRect(xd, &fg, px, py + chh - 1, cw, 1); }
+            if (c.a & A_UL) { getcol(f, &fg); XftDrawRect(xd, &fg, px, py + chh - 1, cw, 1); }
+            if (here && !focused) { /* контур курсора в неактивном окне */
+                getcol(cfg.cursor, &fg);
+                XftDrawRect(xd, &fg, px, py, cw, 1);
+                XftDrawRect(xd, &fg, px, py + chh - 1, cw, 1);
+                XftDrawRect(xd, &fg, px, py, 1, chh);
+                XftDrawRect(xd, &fg, px + cw - 1, py, 1, chh);
+            }
         }
     }
     XCopyArea(dpy, pix, win, gc, 0, 0, winw, winh, 0, 0);
@@ -512,6 +586,8 @@ static void resize(int nc, int nr) {
     if (nr < 1) nr = 1;
     if (nc == cols && nr == rows) return;
     int shift = (!alt && cy >= nr) ? cy - nr + 1 : 0;
+    /* строки, вытолкнутые сверху при уменьшении окна, уходят в историю */
+    for (int i = 0; i < shift && i < rows; i++) hist_push(&main_buf[i * cols], cols);
     main_buf = remap(main_buf, cols, rows, nc, nr, shift);
     alt_buf = remap(alt_buf, cols, rows, nc, nr, 0);
     cols = nc; rows = nr;
@@ -520,6 +596,7 @@ static void resize(int nc, int nr) {
     cx = clampi(cx, 0, cols - 1);
     top = 0; bot = rows - 1;
     wrap_pending = 0; sel_on = 0;
+    if (sb_off > hcount) sb_off = hcount;
     struct winsize ws = {rows, cols, cols * cw, rows * chh};
     if (pty >= 0) ioctl(pty, TIOCSWINSZ, &ws);
 }
@@ -529,6 +606,12 @@ static void newpix(void) {
     pix = XCreatePixmap(dpy, win, winw, winh, depth);
     if (xd) XftDrawChange(xd, pix);
     else xd = XftDrawCreate(dpy, pix, vis, cmap);
+}
+
+static void view_scroll(int d) {
+    if (alt) return;
+    int n = clampi(sb_off + d, 0, hcount);
+    if (n != sb_off) { sb_off = n; sel_on = 0; dirty = 1; }
 }
 
 /* ───────────────────────────── выделение / буфер обмена ───────────────────────────── */
@@ -549,7 +632,8 @@ static void sel_copy(void) {
     if (!seltext) return;
     char *p = seltext;
     for (int i = a; i <= b; i++) {
-        p += utf8enc(scr[i].c ? scr[i].c : ' ', p);
+        Cell c = vcell(i % cols, i / cols);
+        p += utf8enc(c.c ? c.c : ' ', p);
         if (i % cols == cols - 1 || i == b) {
             while (p > seltext && p[-1] == ' ') p--;
             if (i != b) *p++ = '\n';
@@ -564,13 +648,19 @@ static void paste(Atom which) {
 }
 
 static void on_selection_notify(XSelectionEvent *e) {
-    if (e->property == None) return;
+    if (e->property == None) { /* владелец не умеет UTF-8 — пробуем обычную строку */
+        if (e->target == a_utf8) XConvertSelection(dpy, e->selection, XA_STRING, a_paste, win, CurrentTime);
+        return;
+    }
     Atom t; int f; unsigned long n, rem; unsigned char *d = NULL;
     if (XGetWindowProperty(dpy, win, a_paste, 0, 1 << 20, True, AnyPropertyType, &t, &f, &n, &rem, &d) == Success && d) {
-        if (bracket) ptywrite("\033[200~", 6);
-        for (unsigned long i = 0; i < n; i++) if (d[i] == '\n') d[i] = '\r';
-        ptywrite((char *)d, (int)n);
-        if (bracket) ptywrite("\033[201~", 6);
+        for (unsigned long i = 0; i < n; i++) {
+            if (d[i] == '\n') d[i] = '\r';
+            else if (bracket && d[i] == 27) d[i] = ' '; /* нельзя выйти из bracketed paste */
+        }
+        if (bracket) kput("\033[200~", 6);
+        kput((char *)d, (int)n);
+        if (bracket) kput("\033[201~", 6);
         XFree(d);
     }
 }
@@ -585,7 +675,7 @@ static void on_selection_request(XSelectionRequestEvent *r) {
         s.property = r->property;
     } else if ((r->target == a_utf8 || r->target == XA_STRING) && seltext) {
         XChangeProperty(dpy, r->requestor, r->property, r->target, 8, PropModeReplace,
-                        (unsigned char *)seltext, strlen(seltext));
+                        (unsigned char *)seltext, (int)strlen(seltext));
         s.property = r->property;
     }
     XSendEvent(dpy, r->requestor, True, 0, (XEvent *)&s);
@@ -609,8 +699,7 @@ static void key(XKeyEvent *k) {
     if (xic) {
         Status s;
         n = Xutf8LookupString(xic, k, buf, sizeof buf, &ks, &s);
-        if (s == XBufferOverflow || s == XLookupNone) n = 0;
-        if (s == XLookupKeySym) n = 0;
+        if (s == XBufferOverflow || s == XLookupNone || s == XLookupKeySym) n = 0;
     } else n = XLookupString(k, buf, sizeof buf, &ks, NULL);
 
     int sh = k->state & ShiftMask, ct = k->state & ControlMask, al = k->state & Mod1Mask;
@@ -619,6 +708,10 @@ static void key(XKeyEvent *k) {
     if (ks == XK_Insert && sh) { paste(XA_PRIMARY); return; }
     if (sh && ct && (ks == XK_V || ks == XK_v)) { paste(a_clip); return; }
     if (sh && ct && (ks == XK_C || ks == XK_c)) { if (seltext) XSetSelectionOwner(dpy, a_clip, win, CurrentTime); return; }
+    if (sh && !ct && !al && !alt && (ks == XK_Prior || ks == XK_Next)) {
+        view_scroll(ks == XK_Prior ? (rows + 1) / 2 : -((rows + 1) / 2));
+        return;
+    }
 
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
         if (keys[i].k != ks) continue;
@@ -629,14 +722,14 @@ static void key(XKeyEvent *k) {
         } else if (mod > 1) snprintf(out, sizeof out, "\033[1;%d%c", mod, t);
         else if ((t >= 'P' && t <= 'S') || appcur) snprintf(out, sizeof out, "\033O%c", t);
         else snprintf(out, sizeof out, "\033[%c", t);
-        ptywrite(out, strlen(out));
+        kput(out, (int)strlen(out));
         return;
     }
-    if (ks == XK_BackSpace) { ptywrite(al ? "\033\177" : "\177", al ? 2 : 1); return; }
-    if (ks == XK_ISO_Left_Tab) { ptywrite("\033[Z", 3); return; }
+    if (ks == XK_BackSpace) { kput(al ? "\033\177" : "\177", al ? 2 : 1); return; }
+    if (ks == XK_ISO_Left_Tab) { kput("\033[Z", 3); return; }
     if (n > 0) {
-        if (al) ptywrite("\033", 1);
-        ptywrite(buf, n);
+        if (al) kput("\033", 1);
+        kput(buf, n);
     }
 }
 
@@ -661,6 +754,13 @@ int main(int argc, char **argv) {
     setlocale(LC_CTYPE, "");
     init_palette();
     load_config();
+
+    hmax = cfg.scrollback;
+    if (hmax > 0) {
+        hist = calloc((size_t)hmax, sizeof *hist);
+        hlen = calloc((size_t)hmax, sizeof *hlen);
+        if (!hist || !hlen) hmax = 0;
+    }
 
     if (!(dpy = XOpenDisplay(NULL))) { fprintf(stderr, "rterm: не удалось открыть дисплей\n"); return 1; }
     int scrn = DefaultScreen(dpy);
@@ -736,13 +836,16 @@ int main(int argc, char **argv) {
             if (!sh2 || !*sh2) sh2 = "/bin/sh";
             execlp(sh2, sh2, (char *)NULL);
         }
+        perror("rterm: не удалось запустить программу"); /* виден в окне терминала */
+        sleep(5);
         _exit(127);
     }
 
+    draw(); /* первый кадр: pixmap не должен содержать мусор при Expose */
     XMapWindow(dpy, win);
 
     int xfd = ConnectionNumber(dpy);
-    long last = 0;
+    long last = now_ms();
     unsigned char rb[16384];
 
     for (;;) {
@@ -761,8 +864,8 @@ int main(int argc, char **argv) {
                     dirty = 1;
                 }
                 break;
-            case FocusIn: if (xic) XSetICFocus(xic); break;
-            case FocusOut: if (xic) XUnsetICFocus(xic); break;
+            case FocusIn: focused = 1; dirty = 1; if (xic) XSetICFocus(xic); break;
+            case FocusOut: focused = 0; dirty = 1; if (xic) XUnsetICFocus(xic); break;
             case ButtonPress:
                 if (e.xbutton.button == Button1) {
                     cell_at(e.xbutton.x, e.xbutton.y, &sax, &say);
@@ -770,6 +873,14 @@ int main(int argc, char **argv) {
                     sel_drag = 1;
                     if (sel_on) { sel_on = 0; dirty = 1; }
                 } else if (e.xbutton.button == Button2) paste(XA_PRIMARY);
+                else if (e.xbutton.button == Button4 || e.xbutton.button == Button5) {
+                    int up = e.xbutton.button == Button4;
+                    if (alt) { /* на альт. экране колесо → стрелки */
+                        char s[8];
+                        snprintf(s, sizeof s, appcur ? "\033O%c" : "\033[%c", up ? 'A' : 'B');
+                        for (int i = 0; i < 3; i++) ptywrite(s, (int)strlen(s));
+                    } else view_scroll(up ? 3 : -3);
+                }
                 break;
             case MotionNotify:
                 if (sel_drag) {
