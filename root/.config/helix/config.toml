@@ -1,4 +1,4 @@
-theme = "onedark"
+theme = "github_dark"
 
 [editor]
 true-color = true
@@ -12,34 +12,3 @@ mouse = true
 auto-pairs = true
 completion-trigger-len = 1
 end-of-line-diagnostics = "hint"
-
-[editor.cursor-shape]
-insert = "bar"
-normal = "block"
-select = "underline"
-
-[editor.statusline]
-left = ["mode", "spinner", "file-name", "file-modification-indicator"]
-center = []
-right = ["diagnostics", "selections", "position", "file-encoding", "file-type"]
-separator = "│"
-
-[editor.statusline.mode]
-normal = "NORMAL"
-insert = "INSERT"
-select = "SELECT"
-
-[editor.indent-guides]
-render = true
-character = "▏"
-skip-levels = 1
-
-[editor.lsp]
-display-messages = true
-display-inlay-hints = true
-
-[editor.inline-diagnostics]
-cursor-line = "warning"
-
-[editor.file-picker]
-hidden = false
