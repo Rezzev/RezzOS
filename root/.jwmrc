@@ -9,6 +9,7 @@
 	</Group>
 	
 	<StartupCommand>setxkbmap -layout "us,ru" -option "grp:alt_shift_toggle"</StartupCommand>
+	<StartupCommand>feh --bg-fill /usr/share/wallpaper.jng</StartupCommand>
     <!-- Visual Styles -->
     <WindowStyle decorations="motif">
         <Font>Sans-12:bold</Font>
