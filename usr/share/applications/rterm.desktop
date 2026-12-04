@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Exec=/usr/bin/rterm
+Terminal=false
+Categories=Utility;
