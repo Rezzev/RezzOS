@@ -1,15 +1,15 @@
 <?xml version="1.0"?>
 <JWM>
 
-    <!-- The root menu. -->
     <!-- Options for program groups. -->
-	<Group>
-	    <Class>.*</Class>
-	    <Option>notitle</Option>
-	</Group>
-	
-	<StartupCommand>setxkbmap -layout "us,ru" -option "grp:alt_shift_toggle"</StartupCommand>
-	<StartupCommand>feh --bg-fill /usr/share/wallpaper.jng</StartupCommand>
+    <Group>
+        <Class>.*</Class>
+        <Option>notitle</Option>
+    </Group>
+
+    <!-- Startup commands -->
+    <StartupCommand>setxkbmap -layout "us,ru" -option "grp:alt_shift_toggle"</StartupCommand>
+
     <!-- Visual Styles -->
     <WindowStyle decorations="motif">
         <Font>Sans-12:bold</Font>
@@ -24,19 +24,21 @@
             <Opacity>1.0</Opacity>
         </Active>
     </WindowStyle>
+
     <TaskListStyle list="all" group="true">
-      <Font>Sans-12</Font>
-      <Active>
+        <Font>Sans-12</Font>
+        <Active>
+            <Foreground>#FFFFFF</Foreground>
+            <Background>#555555</Background>
+        </Active>
+        <Minimized>
+            <Foreground>#FFFFFF</Foreground>
+            <Background>#111111</Background>
+        </Minimized>
         <Foreground>#FFFFFF</Foreground>
-        <Background>#555555</Background>
-      </Active>
-      <Minimized>
-        <Foreground>#FFFFFF</Foreground>
-        <Background>#111111</Background>
-      </Minimized>
-      <Foreground>#FFFFFF</Foreground>
-      <Background>#333333</Background>
+        <Background>#333333</Background>
     </TaskListStyle>
+
     <PagerStyle>
         <Foreground>#555555</Foreground>
         <Background>#333333</Background>
@@ -46,6 +48,7 @@
             <Background>#004488</Background>
         </Active>
     </PagerStyle>
+
     <MenuStyle decorations="motif">
         <Font>Sans-12</Font>
         <Foreground>#FFFFFF</Foreground>
@@ -56,50 +59,30 @@
         </Active>
         <Opacity>0.85</Opacity>
     </MenuStyle>
+
     <PopupStyle>
         <Font>Sans-12</Font>
         <Foreground>#000000</Foreground>
         <Background>#999999</Background>
     </PopupStyle>
 
-    <!-- Path where icons can be found.
-         IconPath can be listed multiple times to allow searching
-         for icons in multiple paths.
-      -->
-    <IconPath>
-      /usr/local/share/icons/Tango/scalable/actions
-    </IconPath>
-    <IconPath>
-      /usr/local/share/icons/Tango/scalable/apps
-    </IconPath>
-    <IconPath>
-      /usr/local/share/icons/Tango/scalable/places
-    </IconPath>
-    <IconPath>
-      /usr/local/share/icons/Tango/scalable/status
-    </IconPath>
-    <IconPath>
-      /usr/local/share/icons/Tango/scalable/mimetypes
-    </IconPath>
-    <IconPath>
-      /usr/local/share/jwm
-    </IconPath>
-    <IconPath>
-      $HOME/.icons
-      /usr/local/share/icons
-      /usr/local/share/pixmaps
-      /usr/local/lib/X11/icons
-    </IconPath>
-
+    <!-- Paths where icons can be found (each path in its own tag). -->
+    <IconPath>/usr/local/share/icons/Tango/scalable/actions</IconPath>
+    <IconPath>/usr/local/share/icons/Tango/scalable/apps</IconPath>
+    <IconPath>/usr/local/share/icons/Tango/scalable/places</IconPath>
+    <IconPath>/usr/local/share/icons/Tango/scalable/status</IconPath>
+    <IconPath>/usr/local/share/icons/Tango/scalable/mimetypes</IconPath>
+    <IconPath>/usr/local/share/jwm</IconPath>
+    <IconPath>$HOME/.icons</IconPath>
+    <IconPath>/usr/local/share/icons</IconPath>
+    <IconPath>/usr/local/share/pixmaps</IconPath>
+    <IconPath>/usr/local/lib/X11/icons</IconPath>
 
     <!-- Virtual Desktops -->
-    <!-- Desktop tags can be contained within Desktops for desktop names. -->
     <Desktops width="4" height="1">
-        <!-- Default background. Note that a Background tag can be
-              contained within a Desktop tag to give a specific background
-              for that desktop.
-         -->
-        <Background type="solid">#111111</Background>
+        <!-- Обои ставятся через feh при старте и при каждой смене рабочего стола.
+             Проверьте точное имя файла: ls /usr/share/wallpaper* -->
+        <Background type="command">feh --bg-fill /usr/share/wallpaper.jpg</Background>
     </Desktops>
 
     <!-- Double click speed (in milliseconds) -->
@@ -175,12 +158,15 @@
     <Mouse context="minimize" button="-1">minimize</Mouse>
     <Mouse context="minimize" button="2">move</Mouse>
     <Mouse context="minimize" button="-3">shade</Mouse>
+
+    <!-- Super+Q: закрыть окно, Super+D: запуск приложений -->
     <Key mask="4" key="q">close</Key>
-	<Key mask="4" key="d">exec:rofi -show drun</Key>
-	<!-- Весьэкран по нажатию PrintScreen -->
-	<Key key="Print">exec:scrot ~/screenshot_%Y-%m-%d_%H-%M-%S.png</Key>
-	
-	<!-- Выделенная область по Alt + PrintScreen -->
-	<Key mask="A" key="Print">exec:scrot -s ~/screenshot_%Y-%m-%d_%H-%M-%S.png</Key>
-	
+    <Key mask="4" key="d">exec:rofi -show drun</Key>
+
+    <!-- Весь экран по нажатию PrintScreen -->
+    <Key key="Print">exec:scrot ~/screenshot_%Y-%m-%d_%H-%M-%S.png</Key>
+
+    <!-- Выделенная область по Alt + PrintScreen -->
+    <Key mask="A" key="Print">exec:scrot -s ~/screenshot_%Y-%m-%d_%H-%M-%S.png</Key>
+
 </JWM>
