@@ -11,4 +11,4 @@ scrolloff = 8
 mouse = true
 auto-pairs = true
 completion-trigger-len = 1
-end-of-line-diagnostics = "hint"
+
