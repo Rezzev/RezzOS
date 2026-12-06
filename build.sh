@@ -91,7 +91,6 @@ case "$ans" in
         ;;
     n|N)
         echo "Skipped."
-        exit 0
         ;;
     *)
         echo "Invalid input. Please enter 'y' or 'n'."
