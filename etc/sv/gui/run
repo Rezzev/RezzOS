@@ -1,12 +1,18 @@
 #!/bin/sh
 # Runit service for RezzOS GUI (JWM)
+export PATH=/sbin:/bin:/usr/bin:/usr/sbin
+udevadm settle 2>/dev/null || true
+
+GUI_USER=$(awk -F: '$3 == 1000 {print $1; exit}' /etc/passwd 2>/dev/null)
+if [ -n "$GUI_USER" ]; then
+    GUI_HOME=$(awk -F: -v u="$GUI_USER" '$1 == u {print $6; exit}' /etc/passwd 2>/dev/null)
+    export HOME="${GUI_HOME:-/home/$GUI_USER}"
+    export USER="$GUI_USER"
+    cd "$HOME" || cd /
+    exec su - "$GUI_USER" -c startx
+fi
 
 export HOME=/root
 export USER=root
-export PATH=/sbin:/bin:/usr/bin:/usr/sbin
-
-# Wait for udev to populate input devices
-udevadm settle 2>/dev/null || true
-
 cd /root
 exec startx
