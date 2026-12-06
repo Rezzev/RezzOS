@@ -77,6 +77,30 @@ fi
 make install
 cd "$REPO_DIR"
 
+# Input Download Kernel
+printf "Download RezzOS kernel? (y/n): "
+read -r ans
+case "$ans" in
+    y|Y)
+        echo "Downloading..."
+        mkdir -p "$REPO_DIR"
+        wget -P "$REPO_DIR/" "https://github.com/Rezzev/RezzOS/releases/download/1.75/bzImage" || {
+            echo "Error: Failed to download bzImage."
+            exit 1
+        }
+        ;;
+    n|N)
+        echo "Skipped."
+        exit 0
+        ;;
+    *)
+        echo "Invalid input. Please enter 'y' or 'n'."
+        exit 1
+        ;;
+esac
+ 
+
+
 # Smart Kernel Caching: Skip kernel build if bzImage exists unless FORCE_REBUILD_KERNEL=1
 if [ -f "$REPO_DIR/bzImage" ] && [ "${FORCE_REBUILD_KERNEL:-0}" != "1" ]; then
     log "Using existing bzImage kernel. (Set FORCE_REBUILD_KERNEL=1 to rebuild)"
