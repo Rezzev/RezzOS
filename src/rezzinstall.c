@@ -225,9 +225,18 @@ static const char backend_script[] =
 "    done\n"
 "fi\n"
 "\n"
+"blkid_tag() {\n"
+"    val=$(blkid -o value -s \"$1\" \"$2\" 2>/dev/null | head -n1) || val=\n"
+"    case \"$val\" in\n"
+"        *:*|*\" \"*)\n"
+"            val=$(blkid \"$2\" 2>/dev/null | sed -n \"s/.*[[:space:]]$1=\\\"\\\\([^\\\"]*\\\\)\\\".*/\\\\1/p\" | head -n1)\n"
+"            ;;\n"
+"    esac\n"
+"    echo \"$val\"\n"
+"}\n"
 "ESP_GUID=c12a7328-f81f-11d2-ba4b-00a0c93ec93b\n"
 "part_type() {\n"
-"    pt_t=$(blkid -o value -s PART_ENTRY_TYPE \"$1\" 2>/dev/null | tr 'A-Z' 'a-z') || pt_t=\n"
+"    pt_t=$(blkid_tag PART_ENTRY_TYPE \"$1\" | tr 'A-Z' 'a-z') || pt_t=\n"
 "    if [ -z \"$pt_t\" ] && command -v sfdisk >/dev/null 2>&1; then\n"
 "        pt_d=$(parent_disk \"$1\" 2>/dev/null) || pt_d=\n"
 "        if [ -n \"$pt_d\" ]; then\n"
@@ -380,12 +389,12 @@ static const char backend_script[] =
 "        done\n"
 "        if [ -z \"$ESP_PART\" ]; then\n"
 "            for p in $(disk_parts \"$CHOSEN_DISK\"); do\n"
-"                if [ \"$(blkid -o value -s TYPE \"$p\" 2>/dev/null)\" = \"vfat\" ]; then ESP_PART=$p; break; fi\n"
+"                if [ \"$(blkid_tag TYPE \"$p\")\" = \"vfat\" ]; then ESP_PART=$p; break; fi\n"
 "            done\n"
 "        fi\n"
 "        [ -n \"$ESP_PART\" ] || die \"no EFI System Partition on $CHOSEN_DISK: create a ~512 MB partition of type EFI System first\"\n"
 "        detail \"ESP: $ESP_PART\"\n"
-"        if [ -z \"$(blkid -o value -s TYPE \"$ESP_PART\" 2>/dev/null)\" ]; then\n"
+"        if [ -z \"$(blkid_tag TYPE \"$ESP_PART\")\" ]; then\n"
 "            detail \"ESP has no filesystem, formatting as FAT32\"\n"
 "            mkdosfs -n REZZOS_EFI -F32 \"$ESP_PART\" >/dev/null 2>&1 || die \"mkdosfs on $ESP_PART\"\n"
 "        fi\n"
@@ -433,6 +442,7 @@ static const char backend_script[] =
 "fi\n"
 "\n"
 "note \"[6/9] Configuring system, users and localization\"\n"
+"rm -f \"$TARGET_MOUNT/usr/bin/rezzinstall\" \"$TARGET_MOUNT/usr/bin/installer\" \"$TARGET_MOUNT/usr/bin/install-rezzos\" \"$TARGET_MOUNT/sbin/rezzinstall\" \"$TARGET_MOUNT/usr/share/applications/rezzinstall.desktop\"\n"
 "echo \"$CFG_HOSTNAME\" > \"$TARGET_MOUNT/etc/hostname\"\n"
 "cat > \"$TARGET_MOUNT/etc/hosts\" <<EOF\n"
 "127.0.0.1   localhost $CFG_HOSTNAME\n"
@@ -493,7 +503,7 @@ static const char backend_script[] =
 "chown -R 1000:1000 \"$TARGET_MOUNT/home/$CFG_USERNAME\" 2>/dev/null || true\n"
 "chmod 755 \"$TARGET_MOUNT/home/$CFG_USERNAME\"\n"
 "\n"
-"ROOT_ID=$(blkid -o value -s PARTUUID \"$ROOT_PART\" 2>/dev/null | head -n1 | tr 'A-Z' 'a-z') || ROOT_ID=\n"
+"ROOT_ID=$(blkid_tag PARTUUID \"$ROOT_PART\" | tr 'A-Z' 'a-z') || ROOT_ID=\n"
 "case \"$ROOT_ID\" in\n"
 "    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9][0-9]) ;;\n"
 "    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;\n"
@@ -515,7 +525,7 @@ static const char backend_script[] =
 "PARTUUID=$ROOT_ID  /         ext4  rw,noatime   0 1\n"
 "EOF\n"
 "if [ \"$HAVE_DATA\" = \"1\" ]; then\n"
-"    DATA_UUID=$(blkid -o value -s UUID \"$DATA_PART\" 2>/dev/null | head -n1) || DATA_UUID=\n"
+"    DATA_UUID=$(blkid_tag UUID \"$DATA_PART\") || DATA_UUID=\n"
 "    [ -n \"$DATA_UUID\" ] || die \"cannot determine UUID of $DATA_PART\"\n"
 "    echo \"UUID=$DATA_UUID    /mnt/disk ext4  rw,noatime   0 2\" >> \"$TARGET_MOUNT/etc/fstab\"\n"
 "fi\n"
@@ -541,7 +551,7 @@ static const char backend_script[] =
 "set timeout=5\n"
 "\n"
 "menuentry \"RezzOS Linux\" {\n"
-"    linux /boot/bzImage root=PARTUUID=$ROOT_ID rw init=/init quiet loglevel=3 console=tty0 console=ttyS0,115200n8 fbcon=font:$FBFONT random.trust_cpu=on\n"
+"    linux /boot/bzImage root=PARTUUID=$ROOT_ID rw init=/init quiet loglevel=3 console=ttyS0,115200n8 console=tty0 fbcon=font:$FBFONT random.trust_cpu=on rootwait\n"
 "}\n"
 "EOF\n"
 "\n"
@@ -990,8 +1000,20 @@ static void part_probe(const char *dev, gchar **fstype, gchar **label, guint64 *
                      NULL, NULL, &out, NULL, NULL, NULL) && out) {
         gchar **ls = g_strsplit(out, "\n", -1);
         for (int i = 0; ls[i]; i++) {
-            if (g_str_has_prefix(ls[i], "TYPE=") && !*fstype) *fstype = g_strdup(ls[i] + 5);
-            else if (g_str_has_prefix(ls[i], "LABEL=") && !*label) *label = g_strdup(ls[i] + 6);
+            const char *keys[2] = { "TYPE=", "LABEL=" };
+            gchar **dsts[2] = { fstype, label };
+            for (int k = 0; k < 2; k++) {
+                if (*dsts[k]) continue;
+                const char *pos = strstr(ls[i], keys[k]);
+                if (!pos || (pos != ls[i] && pos[-1] != ' ' && pos[-1] != '\t')) continue;
+                pos += strlen(keys[k]);
+                if (*pos == '"') {
+                    const char *end = strchr(pos + 1, '"');
+                    if (end) *dsts[k] = g_strndup(pos + 1, (gsize)(end - (pos + 1)));
+                } else {
+                    *dsts[k] = g_strdup(pos);
+                }
+            }
         }
         g_strfreev(ls);
     }
