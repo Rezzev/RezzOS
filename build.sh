@@ -343,7 +343,6 @@ rm -f "$ROOTFS_DIR/usr/bin/font" "$ROOTFS_DIR/usr/bin/rezzfont" "$ROOTFS_DIR/bin
 cp -a "$REPO_DIR/usr/"* "$ROOTFS_DIR/usr/" 2>/dev/null || true
 cp -a "$REPO_DIR/etc/"* "$ROOTFS_DIR/etc/" 2>/dev/null || true
 [ -d "$REPO_DIR/root" ] && cp -a "$REPO_DIR/root/"* "$ROOTFS_DIR/root/" 2>/dev/null || true
-[ -d "$REPO_DIR/home" ] && cp -a "$REPO_DIR/home/"* "$ROOTFS_DIR/home/" 2>/dev/null || true
 
 # Compile the setconsolefont helper.
 #
