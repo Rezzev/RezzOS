@@ -1,4 +1,0 @@
-@theme "android_notification"
-configuration {
-    terminal: "rterm";
-}
