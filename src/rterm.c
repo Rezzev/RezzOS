@@ -53,12 +53,13 @@ static struct {
 } cfg = {
     .font = "monospace:size=11", .title = "rterm",
     .cols = 100, .rows = 30, .pad = 4, .scrollback = 2000,
-    .fg = 0xc5c8c6, .bg = 0x1d1f21, .cursor = 0xf0c674,
+    .fg = 0xe6edf3, .bg = 0x0d1117, .cursor = 0x58a6ff,
 };
 
+/* GitHub Dark ANSI palette */
 static const uint32_t base16[16] = {
-    0x282a2e, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6,
-    0x969896, 0xd54e53, 0xb9ca4a, 0xe7c547, 0x7aa6da, 0xc397d8, 0x70c0b1, 0xeaeaea,
+    0x484f58, 0xff7b72, 0x3fb950, 0xd29922, 0x58a6ff, 0xbc8cff, 0x39c5cf, 0xb1bac4,
+    0x6e7681, 0xffa198, 0x56d364, 0xe3b341, 0x79c0ff, 0xd2a8ff, 0x56d4dd, 0xf0f6fc,
 };
 
 static void init_palette(void) {
@@ -928,4 +929,3 @@ int main(int argc, char **argv) {
 done:
     close(pty);
     return 0;
-}
