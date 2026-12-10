@@ -49,10 +49,12 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
 static struct {
     char font[128], shell[128], title[64];
     int cols, rows, pad, scrollback;
+    double opacity;
     uint32_t fg, bg, cursor, pal[256];
 } cfg = {
     .font = "monospace:size=11", .title = "rterm",
     .cols = 100, .rows = 30, .pad = 4, .scrollback = 2000,
+    .opacity = 0.92,
     .fg = 0xe6edf3, .bg = 0x0d1117, .cursor = 0x58a6ff,
 };
 
@@ -85,14 +87,15 @@ static void write_default(FILE *f) {
         "# Размер окна в символах и отступ в пикселях\n"
         "columns = %d\n"
         "rows = %d\n"
-        "padding = %d\n\n"
+        "padding = %d\n"
+        "opacity = %.2f\n\n"
         "# Строк истории прокрутки (0 = выключить)\n"
         "scrollback = %d\n\n"
         "foreground = #%06x\n"
         "background = #%06x\n"
         "cursor = #%06x\n\n"
         "# Палитра: 0-7 обычные, 8-15 яркие\n",
-        cfg.font, cfg.title, cfg.cols, cfg.rows, cfg.pad, cfg.scrollback,
+        cfg.font, cfg.title, cfg.cols, cfg.rows, cfg.pad, cfg.opacity, cfg.scrollback,
         cfg.fg, cfg.bg, cfg.cursor);
     for (int i = 0; i < 16; i++) fprintf(f, "color%d = #%06x\n", i, base16[i]);
 }
@@ -146,6 +149,7 @@ static void load_config(void) {
         else if (!strcmp(k, "columns")) cfg.cols = atoi(v) > 0 ? atoi(v) : cfg.cols;
         else if (!strcmp(k, "rows")) cfg.rows = atoi(v) > 0 ? atoi(v) : cfg.rows;
         else if (!strcmp(k, "padding")) cfg.pad = atoi(v) >= 0 ? atoi(v) : cfg.pad;
+        else if (!strcmp(k, "opacity")) { double o = atof(v); cfg.opacity = o < 0.1 ? 0.1 : o > 1.0 ? 1.0 : o; }
         else if (!strcmp(k, "scrollback")) cfg.scrollback = clampi(atoi(v), 0, 100000);
         else if (!strcmp(k, "foreground") && parse_color(v, &c)) cfg.fg = c;
         else if (!strcmp(k, "background") && parse_color(v, &c)) cfg.bg = c;
@@ -502,6 +506,7 @@ static XftDraw *xd;
 static Pixmap pix;
 static GC gc;
 static int cw, chh, winw, winh, depth;
+static double font_zoom = 0.0;
 static XIM xim;
 static XIC xic;
 static Atom a_utf8, a_clip, a_targets, a_paste, a_wmdel;
@@ -510,9 +515,23 @@ static Atom a_utf8, a_clip, a_targets, a_paste, a_wmdel;
 static int sel_drag, sax, say, sbx, sby;
 static char *seltext;
 
-static void getcol(uint32_t rgb, XftColor *c) {
-    XRenderColor r = {((rgb >> 16) & 255) * 257, ((rgb >> 8) & 255) * 257, (rgb & 255) * 257, 0xffff};
+static void getcol_a(uint32_t rgb, uint16_t a, XftColor *c) {
+    uint32_t r8 = (rgb >> 16) & 255, g8 = (rgb >> 8) & 255, b8 = rgb & 255;
+    if (depth == 32 && a != 0xffff) {
+        r8 = (r8 * a) / 0xffff;
+        g8 = (g8 * a) / 0xffff;
+        b8 = (b8 * a) / 0xffff;
+    }
+    XRenderColor r = {(uint16_t)(r8 * 257), (uint16_t)(g8 * 257), (uint16_t)(b8 * 257), a};
     XftColorAllocValue(dpy, vis, cmap, &r, c);
+}
+
+static void getcol(uint32_t rgb, XftColor *c) {
+    getcol_a(rgb, 0xffff, c);
+}
+
+static uint16_t bg_alpha(void) {
+    return depth == 32 ? (uint16_t)(cfg.opacity * 65535.0) : 0xffff;
 }
 
 static void sel_range(int *a, int *b) {
@@ -530,7 +549,7 @@ static int insel(int x, int y) {
 
 static void draw(void) {
     XftColor fg, bg;
-    getcol(cfg.bg, &bg);
+    getcol_a(cfg.bg, bg_alpha(), &bg);
     XftDrawRect(xd, &bg, 0, 0, winw, winh);
     for (int y = 0; y < rows; y++) {
         for (int x = 0; x < cols; x++) {
@@ -693,6 +712,60 @@ static const struct { KeySym k; char t; int n; } keys[] = {
     {XK_F9, '~', 20}, {XK_F10, '~', 21}, {XK_F11, '~', 23}, {XK_F12, '~', 24},
 };
 
+static void load_fonts(int scrn, double delta) {
+    if (delta == 0.0) font_zoom = 0.0;
+    else font_zoom += delta;
+    if (font_zoom < -6.0) font_zoom = -6.0;
+    if (font_zoom > 24.0) font_zoom = 24.0;
+
+    char base[128], fn[160], bn[176];
+    snprintf(base, sizeof base, "%s", cfg.font);
+    double sz = 11.0;
+    char *sp = strstr(base, ":size=");
+    if (!sp) sp = strstr(base, ":pixelsize=");
+    if (sp) {
+        char *val = strchr(sp, '=') + 1;
+        double parsed = atof(val);
+        if (parsed > 0.0) sz = parsed;
+        char *next = strchr(val, ':');
+        if (next) memmove(sp, next, strlen(next) + 1);
+        else *sp = 0;
+    }
+    double nsz = sz + font_zoom > 4.0 ? sz + font_zoom : 4.0;
+    snprintf(fn, sizeof fn, "%s:size=%.1f", base, nsz);
+    snprintf(bn, sizeof bn, "%s:size=%.1f:bold", base, nsz);
+
+    XftFont *nf = XftFontOpenName(dpy, scrn, fn);
+    if (!nf) nf = XftFontOpenName(dpy, scrn, cfg.font);
+    if (!nf) nf = XftFontOpenName(dpy, scrn, "monospace:size=11");
+    if (!nf) return;
+
+    if (fbold && fbold != font) XftFontClose(dpy, fbold);
+    if (font) XftFontClose(dpy, font);
+    font = nf;
+
+    fbold = XftFontOpenName(dpy, scrn, bn);
+    if (!fbold) fbold = font;
+
+    XGlyphInfo gi;
+    XftTextExtents8(dpy, font, (const FcChar8 *)"M", 1, &gi);
+    cw = gi.xOff > 0 ? gi.xOff : font->max_advance_width;
+    chh = font->ascent + font->descent;
+}
+
+static void zoom_font(double delta) {
+    load_fonts(DefaultScreen(dpy), delta);
+    XSizeHints *sh = XAllocSizeHints();
+    sh->flags = PResizeInc | PBaseSize | PMinSize;
+    sh->width_inc = cw; sh->height_inc = chh;
+    sh->base_width = 2 * cfg.pad; sh->base_height = 2 * cfg.pad;
+    sh->min_width = sh->base_width + cw; sh->min_height = sh->base_height + chh;
+    XSetWMNormalHints(dpy, win, sh);
+    XFree(sh);
+    resize((winw - 2 * cfg.pad) / cw, (winh - 2 * cfg.pad) / chh);
+    dirty = 1;
+}
+
 static void key(XKeyEvent *k) {
     char buf[64], out[32];
     KeySym ks = NoSymbol;
@@ -713,6 +786,9 @@ static void key(XKeyEvent *k) {
         view_scroll(ks == XK_Prior ? (rows + 1) / 2 : -((rows + 1) / 2));
         return;
     }
+    if (ct && !al && (ks == XK_equal || ks == XK_plus || ks == XK_KP_Add)) { zoom_font(1.0); return; }
+    if (ct && !al && (ks == XK_minus || ks == XK_KP_Subtract)) { zoom_font(-1.0); return; }
+    if (ct && !al && (ks == XK_0 || ks == XK_KP_0)) { zoom_font(0.0); return; }
 
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
         if (keys[i].k != ks) continue;
@@ -765,29 +841,34 @@ int main(int argc, char **argv) {
 
     if (!(dpy = XOpenDisplay(NULL))) { fprintf(stderr, "rterm: не удалось открыть дисплей\n"); return 1; }
     int scrn = DefaultScreen(dpy);
-    vis = DefaultVisual(dpy, scrn);
-    cmap = DefaultColormap(dpy, scrn);
-    depth = DefaultDepth(dpy, scrn);
+    XVisualInfo vinfo;
+    if (XMatchVisualInfo(dpy, scrn, 32, TrueColor, &vinfo)) {
+        vis = vinfo.visual;
+        depth = 32;
+        cmap = XCreateColormap(dpy, RootWindow(dpy, scrn), vis, AllocNone);
+    } else {
+        vis = DefaultVisual(dpy, scrn);
+        cmap = DefaultColormap(dpy, scrn);
+        depth = DefaultDepth(dpy, scrn);
+    }
 
-    font = XftFontOpenName(dpy, scrn, cfg.font);
-    if (!font) font = XftFontOpenName(dpy, scrn, "monospace:size=11");
+    load_fonts(scrn, 0.0);
     if (!font) { fprintf(stderr, "rterm: шрифт не найден\n"); return 1; }
-    char bn[160];
-    snprintf(bn, sizeof bn, "%s:bold", cfg.font);
-    fbold = XftFontOpenName(dpy, scrn, bn);
-    if (!fbold) fbold = font;
-    XGlyphInfo gi;
-    XftTextExtents8(dpy, font, (const FcChar8 *)"M", 1, &gi);
-    cw = gi.xOff > 0 ? gi.xOff : font->max_advance_width;
-    chh = font->ascent + font->descent;
 
     cols = cfg.cols; rows = cfg.rows;
     winw = cols * cw + 2 * cfg.pad;
     winh = rows * chh + 2 * cfg.pad;
 
     XftColor bgc;
-    getcol(cfg.bg, &bgc);
-    win = XCreateSimpleWindow(dpy, RootWindow(dpy, scrn), 0, 0, winw, winh, 0, 0, bgc.pixel);
+    getcol_a(cfg.bg, bg_alpha(), &bgc);
+    XSetWindowAttributes wattr = {
+        .background_pixel = bgc.pixel,
+        .border_pixel = 0,
+        .colormap = cmap,
+    };
+    win = XCreateWindow(dpy, RootWindow(dpy, scrn), 0, 0, winw, winh, 0,
+                        depth, InputOutput, vis,
+                        CWBackPixel | CWBorderPixel | CWColormap, &wattr);
     gc = XCreateGC(dpy, win, 0, NULL);
     newpix();
 
@@ -929,3 +1010,4 @@ int main(int argc, char **argv) {
 done:
     close(pty);
     return 0;
+}

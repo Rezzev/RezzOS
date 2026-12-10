@@ -11,7 +11,7 @@ STATIC_BINS = $(BINDIR)/setconsolefont $(BINDIR)/swap-offset $(BINDIR)/rtop
 GTK_BINS = $(BINDIR)/rezzconfig $(BINDIR)/rcomp $(BINDIR)/rezzinstall $(BINDIR)/rezzabout
 X11_BINS = $(BINDIR)/rterm
 
-.PHONY: all static-tools gtk-tools x11-tools install build clean
+.PHONY: all static-tools gtk-tools x11-tools install build run clean
 
 ALL_TARGETS = static-tools
 ifeq ($(GTK_EXISTS),1)
@@ -70,6 +70,9 @@ install: all
 
 build:
 	./build.sh
+
+run:
+	GDK_BACKEND=x11 qemu-system-x86_64 -enable-kvm -m 4G -smp 4 -cpu host -cdrom rezzos.iso -hda disk.qcow2 -boot d -vga std -usb -device usb-tablet
 
 clean:
 	rm -rf dl_cache busybox-* linux-* bzImage rootfs.cpio.gz rezzos.iso
