@@ -161,7 +161,7 @@
 
     <!-- Super+Q: закрыть окно, Super+D: запуск приложений -->
     <Key mask="4" key="q">close</Key>
-    <Key mask="4" key="d">exec:rofi -show drun</Key>
+    <Key mask="4" key="d">exec:dmenu_run</Key>
 
     <!-- Весь экран по нажатию PrintScreen -->
     <Key key="Print">exec:scrot ~/screenshot_%Y-%m-%d_%H-%M-%S.png</Key>
