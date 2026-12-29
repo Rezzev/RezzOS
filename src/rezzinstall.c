@@ -1,26 +1,33 @@
 /*
- * rezzinstall.c — single-file GTK3 installer wizard for RezzOS.
+ * rezzinstall.c — single-file command-line installer wizard for RezzOS.
  *
  * Build:
- *   gcc -O2 -Wall -Wextra -o rezzinstall rezzinstall.c \
- *       $(pkg-config --cflags --libs gtk+-3.0)
+ *   gcc -O2 -Wall -Wextra -o rezzinstall rezzinstall.c
  */
 
 #define _GNU_SOURCE
 
-#include <gtk/gtk.h>
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
-#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ====================================================================== */
-/* Embedded backend script (generated from backend.sh)                    */
+/* Embedded backend script                                                */
 /* ====================================================================== */
 
 static const char backend_script[] =
@@ -56,7 +63,7 @@ static const char backend_script[] =
 "    exit \"$cl_rc\"\n"
 "}\n"
 "trap cleanup EXIT\n"
-"# The GUI sends SIGTERM to the whole process group when the user aborts.\n"
+"# The front end sends SIGTERM to the whole process group when the user aborts.\n"
 "trap 'exit 1' INT TERM HUP\n"
 "\n"
 "[ \"$(id -u)\" = \"0\" ] || die \"must be run as root\"\n"
@@ -130,9 +137,30 @@ static const char backend_script[] =
 "    done\n"
 "}\n"
 "\n"
+"# Prints a block device and every device it is built on (LUKS, LVM, md).\n"
+"dev_tree() {\n"
+"    echo \"$1\"\n"
+"    for dt_s in /sys/class/block/\"$1\"/slaves/*; do\n"
+"        if [ -e \"$dt_s\" ]; then dev_tree \"$(basename \"$dt_s\")\"; fi\n"
+"    done\n"
+"}\n"
+"\n"
+"# Names of the devices that hold the running system. Uses major:minor so that\n"
+"# /dev/root, /dev/mapper/* and similar aliases are recognised too.\n"
+"protected_devs() {\n"
+"    awk '$5==\"/\" || $5==\"/boot\" || $5==\"/usr\" || $5==\"/var\" || $5==\"/home\" || $5==\"/mnt/disk\" {\n"
+"             for (i = 7; i < NF; i++) if ($i == \"-\") { print $3, $(i+2); break } }' /proc/self/mountinfo |\n"
+"    while read -r pm_id pm_src; do\n"
+"        if [ -e \"/sys/dev/block/$pm_id\" ]; then\n"
+"            dev_tree \"$(basename \"$(readlink -f \"/sys/dev/block/$pm_id\")\")\"\n"
+"        fi\n"
+"        if [ -b \"$pm_src\" ]; then dev_tree \"$(basename \"$(readlink -f \"$pm_src\")\")\"; fi\n"
+"    done\n"
+"}\n"
+"\n"
 "# Succeeds when the device holds the running system or the live data partition.\n"
 "is_protected() {\n"
-"    awk -v d=\"$1\" '$1==d && ($2==\"/\" || $2==\"/boot\" || $2==\"/usr\" || $2==\"/var\" || $2==\"/home\" || $2==\"/mnt/disk\") {f=1} END{exit !f}' /proc/mounts\n"
+"    protected_devs | grep -qx \"$(basename \"$(readlink -f \"$1\")\")\"\n"
 "}\n"
 "\n"
 "is_mounted() {\n"
@@ -169,7 +197,7 @@ static const char backend_script[] =
 "fi\n"
 "\n"
 "missing=\n"
-"for cmd in cp dd sync grub-install mkfs.ext4 blkid mount umount chroot awk sed tr readlink mktemp basename dirname; do\n"
+"for cmd in cp dd sync grub-install mkfs.ext4 blkid mount umount chroot awk sed tr readlink mktemp basename dirname grep od; do\n"
 "    command -v \"$cmd\" >/dev/null 2>&1 || missing=\"$missing $cmd\"\n"
 "done\n"
 "[ \"$INSTALL_MODE\" != \"auto\" ] || command -v sfdisk >/dev/null 2>&1 || missing=\"$missing sfdisk\"\n"
@@ -251,7 +279,7 @@ static const char backend_script[] =
 "    for chk in \"$MANUAL_ROOT\" \"$MANUAL_DATA\"; do\n"
 "        [ \"$chk\" != \"NONE\" ] || continue\n"
 "        chk_t=$(part_type \"$chk\")\n"
-"        if [ \"$chk_t\" = \"$ESP_GUID\" ] || [ \"$chk_t\" = \"ef\" ]; then\n"
+"        if [ \"$chk_t\" = \"$ESP_GUID\" ] || [ \"$chk_t\" = \"ef\" ] || [ \"$chk_t\" = \"0xef\" ]; then\n"
 "            die \"$chk is an EFI System Partition; refusing to format it\"\n"
 "        fi\n"
 "    done\n"
@@ -278,6 +306,42 @@ static const char backend_script[] =
 "    [ \"$((DATA_SECTORS + SAFETY_SECTORS))\" -lt \"$AVAILABLE\" ] || die \"data partition is too large\"\n"
 "    ROOT_SECTORS=$((AVAILABLE - DATA_SECTORS - SAFETY_SECTORS))\n"
 "    [ \"$ROOT_SECTORS\" -ge $((2 * 2097152)) ] || die \"root partition would be < 2 GB; shrink the data partition\"\n"
+"fi\n"
+"\n"
+"# ---------------------------------------------------------------------\n"
+"# Pre-flight checks: fail BEFORE anything is formatted or erased\n"
+"# ---------------------------------------------------------------------\n"
+"[ -s /boot/bzImage ] || die \"/boot/bzImage is missing on the installation system\"\n"
+"[ -f /init ] || die \"/init is missing on the installation system\"\n"
+"if [ \"$FW\" = \"uefi\" ]; then GRUB_PLATFORM=x86_64-efi; else GRUB_PLATFORM=i386-pc; fi\n"
+"[ -d \"/usr/lib/grub/$GRUB_PLATFORM\" ] || die \"GRUB modules for $GRUB_PLATFORM are missing\"\n"
+"ROOT_HASH=$(hash_password \"$CFG_ROOT_PASS\") || die \"cannot hash the root password (SHA-512 required)\"\n"
+"USER_HASH=$(hash_password \"$CFG_USER_PASS\") || die \"cannot hash the user password (SHA-512 required)\"\n"
+"CFG_ROOT_PASS=\n"
+"CFG_USER_PASS=\n"
+"\n"
+"if [ \"$INSTALL_MODE\" = \"manual\" ] && [ \"$FW\" = \"uefi\" ]; then\n"
+"    ESP_PART=\n"
+"    for p in $(disk_parts \"$CHOSEN_DISK\"); do\n"
+"        if [ \"$p\" = \"$MANUAL_ROOT\" ] || [ \"$p\" = \"$MANUAL_DATA\" ]; then continue; fi\n"
+"        pt=$(part_type \"$p\")\n"
+"        if [ \"$pt\" = \"$ESP_GUID\" ] || [ \"$pt\" = \"ef\" ] || [ \"$pt\" = \"0xef\" ]; then ESP_PART=$p; break; fi\n"
+"    done\n"
+"    if [ -z \"$ESP_PART\" ]; then\n"
+"        for p in $(disk_parts \"$CHOSEN_DISK\"); do\n"
+"            if [ \"$p\" = \"$MANUAL_ROOT\" ] || [ \"$p\" = \"$MANUAL_DATA\" ]; then continue; fi\n"
+"            if [ \"$(blkid_tag TYPE \"$p\")\" = \"vfat\" ]; then ESP_PART=$p; break; fi\n"
+"        done\n"
+"    fi\n"
+"    [ -n \"$ESP_PART\" ] || die \"no EFI System Partition on $CHOSEN_DISK: create a ~512 MB partition of type EFI System first\"\n"
+"fi\n"
+"if [ \"$INSTALL_MODE\" = \"manual\" ] && [ \"$FW\" = \"bios\" ] && command -v sfdisk >/dev/null 2>&1; then\n"
+"    PT_DUMP=$(sfdisk -d \"$CHOSEN_DISK\" 2>/dev/null) || PT_DUMP=\n"
+"    case \"$PT_DUMP\" in\n"
+"        *\"label: gpt\"*)\n"
+"            echo \"$PT_DUMP\" | grep -qi 'type=21686148-6449-6E6F-744E-656564454649' ||\n"
+"                die \"GPT disk without a BIOS boot partition: create a 1 MB partition of type 'BIOS boot' first\" ;;\n"
+"    esac\n"
 "fi\n"
 "\n"
 "case \"$CHOSEN_DISK\" in\n"
@@ -382,17 +446,6 @@ static const char backend_script[] =
 "fi\n"
 "if [ \"$FW\" = \"uefi\" ]; then\n"
 "    if [ \"$INSTALL_MODE\" = \"manual\" ]; then\n"
-"        ESP_PART=\n"
-"        for p in $(disk_parts \"$CHOSEN_DISK\"); do\n"
-"            pt=$(part_type \"$p\")\n"
-"            if [ \"$pt\" = \"$ESP_GUID\" ] || [ \"$pt\" = \"ef\" ]; then ESP_PART=$p; break; fi\n"
-"        done\n"
-"        if [ -z \"$ESP_PART\" ]; then\n"
-"            for p in $(disk_parts \"$CHOSEN_DISK\"); do\n"
-"                if [ \"$(blkid_tag TYPE \"$p\")\" = \"vfat\" ]; then ESP_PART=$p; break; fi\n"
-"            done\n"
-"        fi\n"
-"        [ -n \"$ESP_PART\" ] || die \"no EFI System Partition on $CHOSEN_DISK: create a ~512 MB partition of type EFI System first\"\n"
 "        detail \"ESP: $ESP_PART\"\n"
 "        if [ -z \"$(blkid_tag TYPE \"$ESP_PART\")\" ]; then\n"
 "            detail \"ESP has no filesystem, formatting as FAT32\"\n"
@@ -476,10 +529,6 @@ static const char backend_script[] =
 "EOF\n"
 "chmod 0644 \"$TARGET_MOUNT/etc/passwd\" \"$TARGET_MOUNT/etc/group\"\n"
 "\n"
-"ROOT_HASH=$(hash_password \"$CFG_ROOT_PASS\") || die \"cannot hash the root password (SHA-512 required)\"\n"
-"USER_HASH=$(hash_password \"$CFG_USER_PASS\") || die \"cannot hash the user password (SHA-512 required)\"\n"
-"CFG_ROOT_PASS=\n"
-"CFG_USER_PASS=\n"
 "PWD_DAYS=$(( $(date +%s) / 86400 ))\n"
 "\n"
 "# The file is created already private (umask 077): no window where it is world-readable.\n"
@@ -588,7 +637,7 @@ static const char backend_script[] =
 "        # Dual-boot: never touch other systems' boot files. Back up the ESP and\n"
 "        # install GRUB into its own EFI/RezzOS directory (no --removable).\n"
 "        mkdir -p \"$TARGET_MOUNT/root/esp-backup\"\n"
-"        cp -a \"$TARGET_MOUNT/boot/efi/.\" \"$TARGET_MOUNT/root/esp-backup/\" 2>/dev/null || true\n"
+"        cp -a \"$TARGET_MOUNT/boot/efi/.\" \"$TARGET_MOUNT/root/esp-backup/\" || die \"cannot back up the EFI partition\"\n"
 "        detail \"EFI partition backed up to /root/esp-backup\"\n"
 "        mount -t efivarfs efivarfs \"$TARGET_MOUNT/sys/firmware/efi/efivars\" 2>/dev/null || true\n"
 "        if ! GOUT=$(chroot \"$TARGET_MOUNT\" grub-install --boot-directory=/boot --efi-directory=/boot/efi --target=x86_64-efi --bootloader-id=RezzOS 2>&1); then\n"
@@ -649,113 +698,24 @@ static const char backend_script[] =
 ;
 
 /* ====================================================================== */
-/* Backend deployment                                                     */
+/* Constants and state                                                    */
 /* ====================================================================== */
 
 #define BACKEND_TMP_PATH "/run/rezzinstall-backend.sh"
-static gchar *backend_path = NULL;
+#define LOCK_PATH        "/run/rezzinstall.lock"
+#define LOG_PATH         "/run/rezzinstall.log"
 
-static void secure_zero(void *p, size_t n) {
-    volatile unsigned char *v = p;
-    while (n--) *v++ = 0;
-}
+/* Disk and partition sizes; keep in sync with the backend. */
+#define ESP_SECTORS_UEFI 524288ULL
+#define ALIGN_SECTORS    2048ULL
+#define SAFETY_SECTORS   2048ULL
+#define MIN_ROOT_SECTORS (2ULL * 2097152ULL)
 
-static gboolean write_backend_script(GError **err) {
-    unlink(BACKEND_TMP_PATH);
-    int fd = open(BACKEND_TMP_PATH, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0700);
-    if (fd < 0) {
-        g_set_error(err, G_FILE_ERROR, g_file_error_from_errno(errno),
-                    "cannot create %s: %s", BACKEND_TMP_PATH, g_strerror(errno));
-        return FALSE;
-    }
-    const char *p = backend_script;
-    size_t remaining = strlen(backend_script);
-    while (remaining > 0) {
-        ssize_t n = write(fd, p, remaining);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            int saved = errno;
-            close(fd);
-            unlink(BACKEND_TMP_PATH);
-            g_set_error(err, G_FILE_ERROR, g_file_error_from_errno(saved),
-                        "cannot write %s: %s", BACKEND_TMP_PATH, g_strerror(saved));
-            return FALSE;
-        }
-        p += n;
-        remaining -= (size_t)n;
-    }
-    if (close(fd) != 0) {
-        int saved = errno;
-        unlink(BACKEND_TMP_PATH);
-        g_set_error(err, G_FILE_ERROR, g_file_error_from_errno(saved),
-                    "cannot close %s: %s", BACKEND_TMP_PATH, g_strerror(saved));
-        return FALSE;
-    }
-    backend_path = g_strdup(BACKEND_TMP_PATH);
-    return TRUE;
-}
+#define MAX_DEVS 128
+#define DEV_LEN  80
+#define INPUT_LEN 512
 
-static void remove_backend_script(void) {
-    if (backend_path) {
-        unlink(backend_path);
-        g_free(backend_path);
-        backend_path = NULL;
-    }
-}
-
-/* ====================================================================== */
-/* GUI state                                                              */
-/* ====================================================================== */
-
-enum {
-    PAGE_WELCOME, PAGE_DISK, PAGE_PARTITION, PAGE_USERS,
-    PAGE_LOCALE, PAGE_SUMMARY, PAGE_PROGRESS, N_PAGES
-};
-
-static const char *page_names[N_PAGES] = {
-    "welcome", "disk", "partition", "users", "locale", "summary", "progress"
-};
-
-static GtkWidget *window;
-static GtkWidget *stack;
-static GtkWidget *back_btn, *next_btn, *install_btn;
-
-static GtkWidget *disk_combo;
-
-static GtkWidget *part_mode_combo;
-static GtkWidget *root_part_combo;
-static GtkWidget *data_part_combo;
-static GtkWidget *data_size_entry;
-
-static GtkWidget *hostname_entry;
-static GtkWidget *root_pw1, *root_pw2;
-static GtkWidget *username_entry;
-static GtkWidget *user_pw1, *user_pw2;
-
-static GtkWidget *keyboard_combo;
-static GtkWidget *font_combo;
-
-static GtkWidget *summary_label;
-static GtkWidget *confirm_check;
-
-static GtkWidget *progress_view;
-static GtkWidget *progress_bar;
-static GtkWidget *status_label;
-static GtkWidget *reboot_btn, *close_btn;
-
-static GtkTextBuffer *progress_buf = NULL;
-
-static GPid     backend_pid     = 0;
-static gboolean install_started = FALSE;
-static gboolean install_done    = FALSE;
-static gboolean install_ok      = FALSE;
-static gboolean quit_after_exit = FALSE;
-static gboolean child_exited    = FALSE;
-static gboolean child_ok        = FALSE;
-static int      open_streams    = 0;
-static guint    pulse_timer     = 0;
-
-static int current_page = 0;
+#define N_ELEM(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 static const struct { const char *label; const char *keymap; const char *opt; }
 kb_options[] = {
@@ -772,1041 +732,939 @@ font_options[] = {
     { "8x16 (Classic VGA)",                                "8x16" },
 };
 
-#define N_KB   ((int)G_N_ELEMENTS(kb_options))
-#define N_FONT ((int)G_N_ELEMENTS(font_options))
+static struct {
+    int  manual;
+    char disk[DEV_LEN];
+    char data_size[INPUT_LEN];
+    char root_part[DEV_LEN];
+    char data_part[DEV_LEN];        /* "NONE" = do not use */
+    char hostname[INPUT_LEN];
+    char username[INPUT_LEN];
+    char root_pass[INPUT_LEN];
+    char user_pass[INPUT_LEN];
+    int  kb, font;
+} cfg = {
+    .data_part = "NONE", .hostname = "rezzos", .username = "user", .kb = 1, .font = 0
+};
 
-/* Disk and partition sizes. Leave 1 MiB at the start and room for the
- * backup GPT / safety margin at the end; keep in sync with backend.sh. */
-#define ESP_SECTORS_UEFI 524288ULL
-#define ALIGN_SECTORS    2048ULL
-#define SAFETY_SECTORS   2048ULL
-#define MIN_ROOT_SECTORS (2ULL * 2097152ULL)
+static volatile sig_atomic_t got_int = 0, got_term = 0;
+static struct termios saved_tio;
+static int have_tio = 0;
+static int backend_written = 0;
 
 /* ====================================================================== */
-/* Helpers                                                                */
+/* Terminal helpers                                                       */
 /* ====================================================================== */
 
-static void show_message(GtkMessageType type, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
-static void show_message(GtkMessageType type, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    gchar *msg = g_strdup_vprintf(fmt, ap);
-    va_end(ap);
-    GtkWidget *dlg = gtk_message_dialog_new(window ? GTK_WINDOW(window) : NULL,
-                                            GTK_DIALOG_MODAL | (window ? GTK_DIALOG_DESTROY_WITH_PARENT : 0),
-                                            type, GTK_BUTTONS_OK, "%s", msg);
-    gtk_dialog_run(GTK_DIALOG(dlg));
-    gtk_widget_destroy(dlg);
-    g_free(msg);
+enum { NAV_NEXT, NAV_BACK, NAV_QUIT };
+
+static void secure_zero(void *p, size_t n) {
+    volatile unsigned char *v = p;
+    while (n--) *v++ = 0;
 }
 
-static void log_append(const char *text) {
-    if (!progress_buf) return;
-    GtkTextIter end;
-    gtk_text_buffer_get_end_iter(progress_buf, &end);
-    gtk_text_buffer_insert(progress_buf, &end, text, -1);
-    GtkTextMark *mark = gtk_text_buffer_get_insert(progress_buf);
-    gtk_text_view_scroll_mark_onscreen(GTK_TEXT_VIEW(progress_view), mark);
+static void cleanup(void) {
+    if (have_tio) tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved_tio);
+    if (backend_written) unlink(BACKEND_TMP_PATH);
+    secure_zero(cfg.root_pass, sizeof(cfg.root_pass));
+    secure_zero(cfg.user_pass, sizeof(cfg.user_pass));
 }
 
-static void log_fmt(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
-static void log_fmt(const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    gchar *s = g_strdup_vprintf(fmt, ap);
-    va_end(ap);
-    log_append(s);
-    g_free(s);
+static void on_signal(int sig) {
+    if (sig == SIGINT) got_int = 1;
+    else got_term = 1;
 }
 
-static int clamp_idx(int idx, int n) { return (idx < 0 || idx >= n) ? 0 : idx; }
-
-/* Parses "20G", "512M", "20 GB", "20GiB". Empty input means "use default" (0). */
-static gboolean parse_size_to_sectors(const char *input, guint64 *out, GError **err) {
-    *out = 0;
-    if (!input) return TRUE;
-    gchar *s = g_strdup(input);
-    g_strstrip(s);
-    if (!*s) { g_free(s); return TRUE; }
-
-    /* g_ascii_strtoull accepts a leading '-' and wraps around: reject it up front. */
-    if (!g_ascii_isdigit(*s)) {
-        g_set_error_literal(err, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Size must begin with a number.");
-        g_free(s); return FALSE;
-    }
-    errno = 0;
-    gchar *end = NULL;
-    guint64 n = g_ascii_strtoull(s, &end, 10);
-    if (errno == ERANGE) {
-        g_set_error_literal(err, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Number is too large.");
-        g_free(s); return FALSE;
-    }
-    while (*end == ' ' || *end == '\t') end++;
-    char unit = g_ascii_toupper((guchar)*end);
-    if (unit) end++;
-    if (unit && (*end == 'i' || *end == 'I')) end++;
-    if (*end == 'B' || *end == 'b') end++;
-    while (*end == ' ' || *end == '\t') end++;
-    if (*end != '\0') {
-        g_set_error_literal(err, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Unexpected trailing characters.");
-        g_free(s); return FALSE;
-    }
-    guint64 mult;
-    switch (unit) {
-        case 'G': mult = 2097152ULL; break;
-        case 'M': mult = 2048ULL;    break;
-        case '\0':
-            g_set_error_literal(err, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Size needs a unit (G or M).");
-            g_free(s); return FALSE;
-        default:
-            g_set_error_literal(err, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Unknown unit (use G or M).");
-            g_free(s); return FALSE;
-    }
-    if (n == 0) {
-        g_set_error_literal(err, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Size must be greater than zero.");
-        g_free(s); return FALSE;
-    }
-    if (n > G_MAXUINT64 / mult) {
-        g_set_error_literal(err, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Size is too large.");
-        g_free(s); return FALSE;
-    }
-    *out = n * mult;
-    g_free(s);
-    return TRUE;
+static void heading(const char *title) {
+    printf("\n=== %s ===\n\n", title);
 }
 
-static gchar *read_first_line(const char *path) {
-    gchar *contents = NULL;
-    if (g_file_get_contents(path, &contents, NULL, NULL)) {
-        g_strstrip(contents);
-        return contents;
+/* Reads one line. Returns NAV_NEXT, NAV_BACK (":back") or NAV_QUIT
+ * (":quit", end of input, Ctrl+C). The terminal stays in canonical mode. */
+static int prompt_line(const char *prompt, char *out, size_t size, int secret) {
+    size_t len = 0;
+    int too_long = 0, eof = 0;
+
+    if (secret && have_tio) {
+        struct termios t = saved_tio;
+        t.c_lflag &= ~(tcflag_t)ECHO;
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &t);
     }
-    return NULL;
+    printf("%s", prompt);
+    fflush(stdout);
+    while (!got_int && !got_term) {
+        char c;
+        ssize_t n = read(STDIN_FILENO, &c, 1);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { eof = 1; break; }
+        if (c == '\n') break;
+        if (len + 1 < size) out[len++] = c;
+        else too_long = 1;
+    }
+    out[len] = '\0';
+    if (secret && have_tio) {
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved_tio);
+        printf("\n");
+    }
+    if (eof || got_int || got_term) { printf("\n"); return NAV_QUIT; }
+    if (too_long) {
+        printf("Input is too long.\n");
+        secure_zero(out, size);
+        return prompt_line(prompt, out, size, secret);
+    }
+    if (strcmp(out, ":back") == 0) return NAV_BACK;
+    if (strcmp(out, ":quit") == 0) return NAV_QUIT;
+    return NAV_NEXT;
 }
 
-static guint64 disk_sectors(const char *dev_name) {
-    gchar *path = g_strdup_printf("/sys/block/%s/size", dev_name);
-    gchar *s = read_first_line(path);
-    g_free(path);
-    guint64 sectors = s ? g_ascii_strtoull(s, NULL, 10) : 0;
-    g_free(s);
-    return sectors;
+static void strip(char *s) {
+    char *p = s;
+    while (isspace((unsigned char)*p)) p++;
+    size_t n = strlen(p);
+    while (n && isspace((unsigned char)p[n - 1])) n--;
+    memmove(s, p, n);
+    s[n] = '\0';
 }
 
-static gchar *disk_size_label(const char *dev_name) {
-    gchar *sz = g_format_size(disk_sectors(dev_name) * 512);
-    return sz;
+/* Asks for a number in 1..count. Empty input keeps def (if def >= 0).
+ * If refresh is not NULL, "r" sets *refresh. */
+static int prompt_choice(int count, int def, int *choice, int *refresh) {
+    for (;;) {
+        char line[64], prompt[96];
+        if (def >= 0) snprintf(prompt, sizeof(prompt), "Choice [%d]: ", def + 1);
+        else snprintf(prompt, sizeof(prompt), "Choice: ");
+        int nav = prompt_line(prompt, line, sizeof(line), 0);
+        if (nav != NAV_NEXT) return nav;
+        strip(line);
+        if (refresh && (strcmp(line, "r") == 0 || strcmp(line, "R") == 0)) {
+            *refresh = 1;
+            return NAV_NEXT;
+        }
+        if (!*line && def >= 0) { *choice = def; return NAV_NEXT; }
+        char *end;
+        long v = strtol(line, &end, 10);
+        if (*line && !*end && v >= 1 && v <= count) { *choice = (int)v - 1; return NAV_NEXT; }
+        printf("Enter a number from 1 to %d.\n", count);
+    }
 }
 
-static gchar *disk_model_label(const char *dev_name) {
-    gchar *path = g_strdup_printf("/sys/block/%s/device/model", dev_name);
-    gchar *model = read_first_line(path);
-    g_free(path);
-    if (!model || !*model) { g_free(model); model = g_strdup("Disk"); }
-    return model;
+/* ====================================================================== */
+/* System probing                                                         */
+/* ====================================================================== */
+
+static int read_first_line(const char *path, char *out, size_t size) {
+    FILE *f = fopen(path, "r");
+    out[0] = '\0';
+    if (!f) return 0;
+    if (!fgets(out, (int)size, f)) out[0] = '\0';
+    fclose(f);
+    strip(out);
+    return 1;
+}
+
+static unsigned long long sys_value(const char *name, const char *attr) {
+    char path[512], s[64];
+    snprintf(path, sizeof(path), "/sys/class/block/%s/%s", name, attr);
+    return read_first_line(path, s, sizeof(s)) ? strtoull(s, NULL, 10) : 0;
+}
+
+static int is_partition(const char *name) {
+    char path[512];
+    snprintf(path, sizeof(path), "/sys/class/block/%s/partition", name);
+    return access(path, F_OK) == 0;
+}
+
+static const char *base_name(const char *p) {
+    const char *s = strrchr(p, '/');
+    return s ? s + 1 : p;
+}
+
+/* Sizes are shown in binary units, the same ones the size input uses. */
+static void format_size(unsigned long long sectors, char *out, size_t size) {
+    double mib = (double)sectors / 2048.0;
+    if (mib >= 1024.0) snprintf(out, size, "%.1f GiB", mib / 1024.0);
+    else snprintf(out, size, "%.0f MiB", mib);
 }
 
 /* ---- "is this device used by the running system?" -------------------- */
 
-static gboolean is_system_mountpoint(const char *mp) {
-    static const char *const protected_mps[] = { "/", "/boot", "/usr", "/var", "/home", "/mnt/disk", NULL };
-    for (int i = 0; protected_mps[i]; i++)
-        if (strcmp(mp, protected_mps[i]) == 0) return TRUE;
-    return FALSE;
+static char protected_names[MAX_DEVS][DEV_LEN];
+static int n_protected = 0;
+
+static void protect_tree(const char *name, int depth) {
+    if (depth > 8 || n_protected >= MAX_DEVS) return;
+    snprintf(protected_names[n_protected++], DEV_LEN, "%s", name);
+    char path[512];
+    snprintf(path, sizeof(path), "/sys/class/block/%s/slaves", name);
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL)
+        if (e->d_name[0] != '.') protect_tree(e->d_name, depth + 1);
+    closedir(d);
 }
 
-static gboolean dev_in_use_by_system(const char *dev) {
-    gchar *contents = NULL;
-    gboolean res = FALSE;
-    if (!g_file_get_contents("/proc/mounts", &contents, NULL, NULL)) return FALSE;
-    gchar **lines = g_strsplit(contents, "\n", -1);
-    for (int i = 0; lines[i] && !res; i++) {
-        gchar **f = g_strsplit(lines[i], " ", 3);
-        if (f[0] && f[1] && strcmp(f[0], dev) == 0 && is_system_mountpoint(f[1])) res = TRUE;
-        g_strfreev(f);
+static void protect_link(const char *path) {
+    char real[4096];
+    if (realpath(path, real)) protect_tree(base_name(real), 0);
+}
+
+static void scan_protected(void) {
+    static const char *const mps[] = { "/", "/boot", "/usr", "/var", "/home", "/mnt/disk" };
+    n_protected = 0;
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    if (!f) return;
+    char line[4096];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned int maj, min;
+        char mp[1024], src[1024], path[64];
+        if (sscanf(line, "%*u %*u %u:%u %*s %1023s", &maj, &min, mp) != 3) continue;
+        int wanted = 0;
+        for (int i = 0; i < N_ELEM(mps); i++)
+            if (strcmp(mp, mps[i]) == 0) wanted = 1;
+        if (!wanted) continue;
+        snprintf(path, sizeof(path), "/sys/dev/block/%u:%u", maj, min);
+        protect_link(path);
+        const char *sep = strstr(line, " - ");
+        struct stat st;
+        if (sep && sscanf(sep + 3, "%*s %1023s", src) == 1 &&
+            stat(src, &st) == 0 && S_ISBLK(st.st_mode))
+            protect_link(src);
     }
-    g_strfreev(lines);
-    g_free(contents);
+    fclose(f);
+}
+
+static int is_protected(const char *name) {
+    for (int i = 0; i < n_protected; i++)
+        if (strcmp(protected_names[i], name) == 0) return 1;
+    return 0;
+}
+
+static int disk_in_use(const char *name) {
+    if (is_protected(name)) return 1;
+    for (int i = 0; i < n_protected; i++)
+        if (is_partition(protected_names[i])) {
+            char path[512];
+            snprintf(path, sizeof(path), "/sys/block/%s/%s", name, protected_names[i]);
+            if (access(path, F_OK) == 0) return 1;
+        }
+    return 0;
+}
+
+/* Is the device (or, for a disk, any of its partitions) mounted right now? */
+static int is_mounted(const char *dev) {
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return 0;
+    char line[4096], src[1024];
+    size_t n = strlen(dev);
+    int res = 0;
+    int whole = !is_partition(base_name(dev));
+    while (!res && fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%1023s", src) != 1 || strncmp(src, dev, n) != 0) continue;
+        if (!src[n]) res = 1;
+        else if (whole) {
+            const char *s = src + n;
+            if (isdigit((unsigned char)dev[n - 1])) { if (*s != 'p') continue; s++; }
+            if (isdigit((unsigned char)*s)) res = 1;
+        }
+    }
+    fclose(f);
     return res;
 }
 
-static gboolean disk_in_use(const char *name) {
-    gchar *dev = g_strdup_printf("/dev/%s", name);
-    gboolean used = dev_in_use_by_system(dev);
-    g_free(dev);
-    if (used) return TRUE;
-
-    gchar *dpath = g_strdup_printf("/sys/block/%s", name);
-    GDir *d = g_dir_open(dpath, 0, NULL);
-    if (d) {
-        const gchar *e;
-        while (!used && (e = g_dir_read_name(d)) != NULL) {
-            if (!g_str_has_prefix(e, name)) continue;
-            gchar *pp = g_strdup_printf("%s/%s/partition", dpath, e);
-            if (g_file_test(pp, G_FILE_TEST_EXISTS)) {
-                gchar *pd = g_strdup_printf("/dev/%s", e);
-                used = dev_in_use_by_system(pd);
-                g_free(pd);
-            }
-            g_free(pp);
-        }
-        g_dir_close(d);
-    }
-    g_free(dpath);
-    return used;
+static int cmp_dev(const void *a, const void *b) {
+    return strverscmp((const char *)a, (const char *)b);
 }
 
-static void populate_disks(void) {
-    const gchar *prev_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(disk_combo));
-    gchar *prev_keep = prev_id ? g_strdup(prev_id) : NULL;
-    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(disk_combo));
-    GDir *dir = g_dir_open("/sys/block", 0, NULL);
-    if (!dir) { g_free(prev_keep); return; }
-    const gchar *name;
-    int idx = 0, restore = -1;
-    while ((name = g_dir_read_name(dir)) != NULL) {
-        if (g_str_has_prefix(name, "loop") || g_str_has_prefix(name, "ram") ||
-            g_str_has_prefix(name, "zram") || g_str_has_prefix(name, "sr")  ||
-            g_str_has_prefix(name, "fd")   || g_str_has_prefix(name, "nbd")) continue;
+static int list_disks(char devs[][DEV_LEN]) {
+    static const char *const skip[] = { "loop", "ram", "zram", "sr", "fd", "nbd", "dm-" };
+    int n = 0;
+    scan_protected();
+    DIR *d = opendir("/sys/block");
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL && n < MAX_DEVS) {
+        const char *name = e->d_name;
+        if (name[0] == '.' || strlen(name) + 6 > DEV_LEN) continue;
+        int skipped = 0;
+        for (int i = 0; i < N_ELEM(skip); i++)
+            if (strncmp(name, skip[i], strlen(skip[i])) == 0) skipped = 1;
+        /* eMMC boot areas, empty card readers and read-only devices. */
+        if (strncmp(name, "mmcblk", 6) == 0 && (strstr(name, "boot") || strstr(name, "rpmb"))) skipped = 1;
+        if (skipped || sys_value(name, "size") == 0 || sys_value(name, "ro") != 0) continue;
         if (disk_in_use(name)) continue;   /* never offer the disk we are running from */
-        gchar *devpath = g_strdup_printf("/dev/%s", name);
-        if (g_file_test(devpath, G_FILE_TEST_EXISTS)) {
-            gchar *size  = disk_size_label(name);
-            gchar *model = disk_model_label(name);
-            gchar *label = g_strdup_printf("%s — %s (%s)", devpath, size, model);
-            gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(disk_combo), devpath, label);
-            if (prev_keep && g_strcmp0(prev_keep, devpath) == 0) restore = idx;
-            idx++;
-            g_free(size); g_free(model); g_free(label);
-        }
-        g_free(devpath);
+        char dev[512];
+        snprintf(dev, sizeof(dev), "/dev/%s", name);
+        if (access(dev, F_OK) != 0) continue;
+        snprintf(devs[n++], DEV_LEN, "%.*s", DEV_LEN - 1, dev);
     }
-    g_dir_close(dir);
-    gtk_combo_box_set_active(GTK_COMBO_BOX(disk_combo), restore >= 0 ? restore : 0);
-    g_free(prev_keep);
+    closedir(d);
+    qsort(devs, (size_t)n, DEV_LEN, cmp_dev);
+    return n;
 }
 
-static void part_probe(const char *dev, gchar **fstype, gchar **label, guint64 *bytes) {
-    *fstype = NULL; *label = NULL; *bytes = 0;
-    const char *name = strrchr(dev, '/');
-    name = name ? name + 1 : dev;
-    gchar *p = g_strdup_printf("/sys/class/block/%s/size", name);
-    gchar *s = read_first_line(p);
-    g_free(p);
-    if (s) { *bytes = g_ascii_strtoull(s, NULL, 10) * 512; g_free(s); }
-    gchar *out = NULL;
-    gchar *argv[] = { (gchar *)"blkid", (gchar *)"-o", (gchar *)"export", (gchar *)dev, NULL };
-    if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
-                     NULL, NULL, &out, NULL, NULL, NULL) && out) {
-        gchar **ls = g_strsplit(out, "\n", -1);
-        for (int i = 0; ls[i]; i++) {
-            const char *keys[2] = { "TYPE=", "LABEL=" };
-            gchar **dsts[2] = { fstype, label };
-            for (int k = 0; k < 2; k++) {
-                if (*dsts[k]) continue;
-                const char *pos = strstr(ls[i], keys[k]);
-                if (!pos || (pos != ls[i] && pos[-1] != ' ' && pos[-1] != '\t')) continue;
-                pos += strlen(keys[k]);
-                if (*pos == '"') {
-                    const char *end = strchr(pos + 1, '"');
-                    if (end) *dsts[k] = g_strndup(pos + 1, (gsize)(end - (pos + 1)));
-                } else {
-                    *dsts[k] = g_strdup(pos);
-                }
-            }
-        }
-        g_strfreev(ls);
-    }
-    g_free(out);
+static void disk_describe(const char *dev, char *out, size_t size) {
+    char path[512], model[128], sz[32];
+    const char *name = base_name(dev);
+    snprintf(path, sizeof(path), "/sys/block/%s/device/model", name);
+    read_first_line(path, model, sizeof(model));
+    format_size(sys_value(name, "size"), sz, sizeof(sz));
+    snprintf(out, size, "%s — %s (%s)%s", dev, sz, *model ? model : "Disk",
+             is_mounted(dev) ? " [has mounted partitions]" : "");
 }
 
-static gchar *part_describe(const char *dev) {
-    gchar *fs, *label;
-    guint64 bytes;
-    part_probe(dev, &fs, &label, &bytes);
-    gchar *sz = g_format_size(bytes);
-    gchar *res;
-    if (fs && label)  res = g_strdup_printf("%s — %s, %s, '%s'", dev, sz, fs, label);
-    else if (fs)      res = g_strdup_printf("%s — %s, %s", dev, sz, fs);
-    else              res = g_strdup_printf("%s — %s, (no filesystem)", dev, sz);
-    g_free(sz); g_free(fs); g_free(label);
-    return res;
-}
-
-static void populate_partitions(GtkComboBoxText *combo, gboolean include_none) {
-    gtk_combo_box_text_remove_all(combo);
-    if (include_none) gtk_combo_box_text_append(combo, "NONE", "(Do not use)");
-    else gtk_combo_box_text_append(combo, "UNSET", "(select a partition)");
-
+static int list_partitions(char devs[][DEV_LEN]) {
+    int n = 0;
+    scan_protected();
     FILE *fp = fopen("/proc/partitions", "r");
-    if (!fp) { gtk_combo_box_set_active(GTK_COMBO_BOX(combo), 0); return; }
+    if (!fp) return 0;
     char line[256];
-    while (fgets(line, sizeof(line), fp)) {
+    while (fgets(line, sizeof(line), fp) && n < MAX_DEVS) {
         unsigned int major, minor;
         unsigned long long blocks;
         char name[64];
         if (sscanf(line, " %u %u %llu %63s", &major, &minor, &blocks, name) != 4) continue;
         if (strncmp(name, "loop", 4) == 0 || strncmp(name, "ram", 3) == 0 || strncmp(name, "sr", 2) == 0) continue;
-        /* Only real partitions, not whole disks. */
-        char sys_path[256];
-        snprintf(sys_path, sizeof(sys_path), "/sys/class/block/%s/partition", name);
-        if (!g_file_test(sys_path, G_FILE_TEST_EXISTS)) continue;
-        char dev[80];
-        snprintf(dev, sizeof(dev), "/dev/%s", name);
-        if (dev_in_use_by_system(dev)) continue;   /* never offer the running system's partitions */
-        gchar *lbl = part_describe(dev);
-        gtk_combo_box_text_append(combo, dev, lbl);
-        g_free(lbl);
+        if (!is_partition(name)) continue;       /* only real partitions, not whole disks */
+        if (is_protected(name)) continue;        /* never offer the running system's partitions */
+        snprintf(devs[n++], DEV_LEN, "/dev/%s", name);
     }
     fclose(fp);
-    gtk_combo_box_set_active(GTK_COMBO_BOX(combo), 0);
+    return n;
 }
 
-/* ---- input validation ------------------------------------------------ */
+/* Runs blkid without a shell and copies TYPE and LABEL out of its output. */
+static void blkid_probe(const char *dev, char *fstype, char *label, size_t size) {
+    fstype[0] = label[0] = '\0';
+    int p[2];
+    if (pipe(p) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int null = open("/dev/null", O_WRONLY);
+        dup2(p[1], STDOUT_FILENO);
+        if (null >= 0) dup2(null, STDERR_FILENO);
+        close(p[0]); close(p[1]);
+        execlp("blkid", "blkid", "-o", "export", dev, (char *)NULL);
+        _exit(127);
+    }
+    close(p[1]);
+    FILE *f = fdopen(p[0], "r");
+    if (!f) close(p[0]);
+    char line[1024];
+    while (f && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\n")] = '\0';
+        const char *keys[2] = { "TYPE=", "LABEL=" };
+        char *dsts[2] = { fstype, label };
+        for (int k = 0; k < 2; k++) {
+            const char *pos = strstr(line, keys[k]);
+            if (dsts[k][0] || !pos || (pos != line && pos[-1] != ' ' && pos[-1] != '\t')) continue;
+            pos += strlen(keys[k]);
+            int quoted = (*pos == '"');
+            if (quoted) pos++;
+            size_t n = 0;
+            while (*pos && !(quoted && *pos == '"') && n + 1 < size) {
+                if (!quoted && *pos == '\\' && pos[1]) pos++;
+                dsts[k][n++] = iscntrl((unsigned char)*pos) ? '?' : *pos;
+                pos++;
+            }
+            dsts[k][n] = '\0';
+        }
+    }
+    if (f) fclose(f);
+    if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
 
-static gboolean valid_hostname(const char *h) {
+static void part_describe(const char *dev, char *out, size_t size) {
+    char fs[128], label[128], sz[32];
+    blkid_probe(dev, fs, label, sizeof(fs));
+    format_size(sys_value(base_name(dev), "size"), sz, sizeof(sz));
+    const char *m = is_mounted(dev) ? " [mounted]" : "";
+    if (*fs && *label) snprintf(out, size, "%s — %s, %s, '%s'%s", dev, sz, fs, label, m);
+    else if (*fs)      snprintf(out, size, "%s — %s, %s%s", dev, sz, fs, m);
+    else               snprintf(out, size, "%s — %s, (no filesystem)%s", dev, sz, m);
+}
+
+/* ====================================================================== */
+/* Input validation                                                       */
+/* ====================================================================== */
+
+/* Parses "20G", "512M", "20 GB", "20GiB". Empty input means "use default" (0).
+ * Returns NULL on success or an error message. */
+static const char *parse_size_to_sectors(const char *s, unsigned long long *out) {
+    *out = 0;
+    while (isspace((unsigned char)*s)) s++;
+    if (!*s) return NULL;
+    /* strtoull accepts a leading '-' and wraps around: reject it up front. */
+    if (!isdigit((unsigned char)*s)) return "Size must begin with a number.";
+    errno = 0;
+    char *end = NULL;
+    unsigned long long n = strtoull(s, &end, 10);
+    if (errno == ERANGE) return "Number is too large.";
+    while (*end == ' ' || *end == '\t') end++;
+    char unit = (char)toupper((unsigned char)*end);
+    if (unit) end++;
+    if (unit && (*end == 'i' || *end == 'I')) end++;
+    if (*end == 'B' || *end == 'b') end++;
+    while (isspace((unsigned char)*end)) end++;
+    if (*end) return "Unexpected trailing characters.";
+    unsigned long long mult;
+    switch (unit) {
+        case 'G':  mult = 2097152ULL; break;
+        case 'M':  mult = 2048ULL;    break;
+        case '\0': return "Size needs a unit (G or M).";
+        default:   return "Unknown unit (use G or M).";
+    }
+    if (n == 0) return "Size must be greater than zero.";
+    if (n > UINT64_MAX / mult) return "Size is too large.";
+    *out = n * mult;
+    return NULL;
+}
+
+/* Same math as the backend: will the root partition be large enough? */
+static int layout_fits(const char *disk, unsigned long long data) {
+    unsigned long long total = sys_value(base_name(disk), "size");
+    struct stat st;
+    int uefi = stat("/sys/firmware/efi", &st) == 0 && S_ISDIR(st.st_mode);
+    unsigned long long used = ALIGN_SECTORS + (uefi ? ESP_SECTORS_UEFI : 0);
+    unsigned long long avail = total > used ? total - used : 0;
+    if (data == 0) data = avail / 2;
+    return avail > SAFETY_SECTORS && data < avail - SAFETY_SECTORS &&
+           avail - data - SAFETY_SECTORS >= MIN_ROOT_SECTORS;
+}
+
+static int valid_hostname(const char *h) {
     size_t n = strlen(h);
-    if (n == 0 || n > 63) return FALSE;
-    if (h[0] == '-' || h[n - 1] == '-') return FALSE;
+    if (n == 0 || n > 63 || h[0] == '-' || h[n - 1] == '-') return 0;
     for (; *h; h++)
-        if (!g_ascii_isalnum(*h) && *h != '-') return FALSE;
-    return TRUE;
+        if (!isalnum((unsigned char)*h) && *h != '-') return 0;
+    return 1;
 }
 
-static gboolean valid_username(const char *u) {
+static int valid_username(const char *u) {
     static const char *const reserved[] = {
-        "root", "nobody", "messagebus", "wheel", "sudo", "audio", "video", "input", "netdev", NULL
+        "root", "nobody", "messagebus", "wheel", "sudo", "audio", "video", "input", "netdev"
     };
     size_t n = strlen(u);
-    if (n == 0 || n > 32) return FALSE;
-    if (!(g_ascii_islower(u[0]) || u[0] == '_')) return FALSE;
+    if (n == 0 || n > 32) return 0;
+    if (!(islower((unsigned char)u[0]) || u[0] == '_')) return 0;
     for (const char *c = u; *c; c++)
-        if (!(g_ascii_islower(*c) || g_ascii_isdigit(*c) || *c == '_' || *c == '-')) return FALSE;
-    for (int i = 0; reserved[i]; i++)
-        if (strcmp(u, reserved[i]) == 0) return FALSE;
-    return TRUE;
+        if (!(islower((unsigned char)*c) || isdigit((unsigned char)*c) || *c == '_' || *c == '-')) return 0;
+    for (int i = 0; i < N_ELEM(reserved); i++)
+        if (strcmp(u, reserved[i]) == 0) return 0;
+    return 1;
 }
 
 /* ====================================================================== */
-/* Pages                                                                  */
+/* Wizard pages                                                           */
 /* ====================================================================== */
 
-static GtkWidget *page_container(void) {
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_container_set_border_width(GTK_CONTAINER(box), 20);
-    return box;
+static int page_welcome(void) {
+    heading("RezzOS Installer");
+    printf("This wizard will install RezzOS onto a disk.\n\n"
+           "It will walk you through selecting a target disk, setting up an administrator\n"
+           "and user account, and choosing a keyboard layout and console font.\n\n"
+           "Commands available at any prompt: :back (previous step), :quit (exit).\n\n");
+    char line[16];
+    int nav = prompt_line("Press Enter to begin: ", line, sizeof(line), 0);
+    return nav == NAV_BACK ? NAV_NEXT : nav;
 }
 
-static GtkWidget *labeled_row(GtkWidget *parent, const char *label_text) {
-    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget *lbl = gtk_label_new(label_text);
-    gtk_widget_set_size_request(lbl, 190, -1);
-    gtk_label_set_xalign(GTK_LABEL(lbl), 0.0);
-    gtk_box_pack_start(GTK_BOX(row), lbl, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(parent), row, FALSE, FALSE, 0);
-    return row;
+static int page_mode(void) {
+    heading("Partition Layout: install mode");
+    printf("  1) Erase entire disk (automatic)\n"
+           "  2) Manual partitions (dual-boot)\n");
+    return prompt_choice(2, cfg.manual, &cfg.manual, NULL);
 }
 
-static GtkWidget *password_entry(void) {
-    GtkWidget *e = gtk_entry_new();
-    gtk_entry_set_visibility(GTK_ENTRY(e), FALSE);
-    gtk_entry_set_input_purpose(GTK_ENTRY(e), GTK_INPUT_PURPOSE_PASSWORD);
-    return e;
+static int select_disk(void) {
+    for (;;) {
+        static char devs[MAX_DEVS][DEV_LEN];
+        int n = list_disks(devs), def = -1, choice = 0, refresh = 0, nav;
+        heading("Select Target Disk");
+        printf("WARNING: in automatic mode all data on the selected disk will be erased.\n"
+               "Disks used by the running system are not listed.\n\n");
+        for (int i = 0; i < n; i++) {
+            char d[320];
+            disk_describe(devs[i], d, sizeof(d));
+            printf("  %d) %s\n", i + 1, d);
+            if (strcmp(devs[i], cfg.disk) == 0) def = i;
+        }
+        if (!n) printf("  No suitable disks found.\n");
+        printf("  r) Refresh disk list\n");
+        nav = prompt_choice(n, def, &choice, &refresh);
+        if (nav != NAV_NEXT) return nav;
+        if (refresh) continue;
+        if (!n) continue;
+        snprintf(cfg.disk, sizeof(cfg.disk), "%s", devs[choice]);
+        return NAV_NEXT;
+    }
 }
 
-static GtkWidget *build_welcome_page(void) {
-    GtkWidget *box = page_container();
-    GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title), "<span size='xx-large' weight='bold'>RezzOS Installer</span>");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
-    gtk_box_pack_start(GTK_BOX(box), title, FALSE, FALSE, 10);
-    GtkWidget *desc = gtk_label_new(
-        "This wizard will install RezzOS onto a disk.\n\n"
-        "It will walk you through selecting a target disk, setting up an administrator "
-        "and user account, and choosing a keyboard layout and console font.\n\n"
-        "Click Next to begin.");
-    gtk_label_set_line_wrap(GTK_LABEL(desc), TRUE);
-    gtk_label_set_xalign(GTK_LABEL(desc), 0.0);
-    gtk_box_pack_start(GTK_BOX(box), desc, FALSE, FALSE, 0);
-    return box;
+static int select_data_size(void) {
+    for (;;) {
+        char line[INPUT_LEN], prompt[INPUT_LEN + 64];
+        printf("\nData partition size, e.g. 20G ('half' = half of the disk).\n");
+        snprintf(prompt, sizeof(prompt), "Size [%s]: ", *cfg.data_size ? cfg.data_size : "half");
+        int nav = prompt_line(prompt, line, sizeof(line), 0);
+        if (nav != NAV_NEXT) return nav;
+        strip(line);
+        if (!*line) snprintf(line, sizeof(line), "%s", cfg.data_size);
+        if (strcmp(line, "half") == 0) line[0] = '\0';
+        unsigned long long data;
+        const char *err = parse_size_to_sectors(line, &data);
+        if (err) { printf("Invalid data partition size: %s\n", err); continue; }
+        if (!layout_fits(cfg.disk, data)) {
+            printf("The disk is too small for this layout: the root partition needs at least 2 GiB.\n"
+                   "Use a smaller data partition or a larger disk (:back to choose another disk).\n");
+            continue;
+        }
+        memcpy(cfg.data_size, line, sizeof(cfg.data_size));
+        return NAV_NEXT;
+    }
 }
 
-static void on_refresh_disks(GtkButton *b G_GNUC_UNUSED, gpointer d G_GNUC_UNUSED) {
-    populate_disks();
-    if (root_part_combo) populate_partitions(GTK_COMBO_BOX_TEXT(root_part_combo), FALSE);
-    if (data_part_combo) populate_partitions(GTK_COMBO_BOX_TEXT(data_part_combo), TRUE);
+/* data = 0: root partition, data = 1: data partition. */
+static int select_partition(int data) {
+    for (;;) {
+        static char devs[MAX_DEVS][DEV_LEN];
+        char *target = data ? cfg.data_part : cfg.root_part;
+        int n = list_partitions(devs), def = -1, choice = 0, refresh = 0, count = 0, nav;
+        heading(data ? "Data partition (/mnt/disk)" : "Partition for RezzOS (/)");
+        printf("The selected partition will be FORMATTED. On UEFI systems an existing EFI System\n"
+               "Partition on the same disk is used and backed up; other systems are not touched.\n\n");
+        if (data) {
+            printf("  %d) (Do not use)\n", ++count);
+            if (strcmp(cfg.data_part, "NONE") == 0) def = 0;
+        }
+        for (int i = 0; i < n; i++) {
+            char d[512];
+            if (data && strcmp(devs[i], cfg.root_part) == 0) continue;
+            part_describe(devs[i], d, sizeof(d));
+            printf("  %d) %s\n", ++count, d);
+            if (strcmp(devs[i], target) == 0) def = count - 1;
+            /* Compact the array so that it matches the numbers on screen. */
+            memmove(devs[count - 1 - data], devs[i], DEV_LEN);
+        }
+        if (!count) printf("  No suitable partitions found.\n");
+        printf("  r) Refresh partition list\n");
+        nav = prompt_choice(count, def, &choice, &refresh);
+        if (nav != NAV_NEXT) return nav;
+        if (refresh || !count) continue;
+        snprintf(target, DEV_LEN, "%s", (data && choice == 0) ? "NONE" : devs[choice - data]);
+        return NAV_NEXT;
+    }
 }
 
-static GtkWidget *build_disk_page(void) {
-    GtkWidget *box = page_container();
-    GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title), "<span size='large' weight='bold'>Select Target Disk</span>");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
-    gtk_box_pack_start(GTK_BOX(box), title, FALSE, FALSE, 6);
-    GtkWidget *warn = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(warn),
-        "<span foreground='red' weight='bold'>In automatic mode all data on the selected disk will be erased.</span>");
-    gtk_label_set_xalign(GTK_LABEL(warn), 0.0);
-    gtk_label_set_line_wrap(GTK_LABEL(warn), TRUE);
-    gtk_box_pack_start(GTK_BOX(box), warn, FALSE, FALSE, 0);
-    GtkWidget *hint = gtk_label_new("Disks used by the running system are not listed.");
-    gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
-    gtk_box_pack_start(GTK_BOX(box), hint, FALSE, FALSE, 0);
-    disk_combo = gtk_combo_box_text_new();
-    gtk_widget_set_margin_top(disk_combo, 6);
-    gtk_box_pack_start(GTK_BOX(box), disk_combo, FALSE, FALSE, 6);
-    GtkWidget *refresh = gtk_button_new_with_label("Refresh Disk List");
-    g_signal_connect(refresh, "clicked", G_CALLBACK(on_refresh_disks), NULL);
-    gtk_box_pack_start(GTK_BOX(box), refresh, FALSE, FALSE, 0);
-    populate_disks();
-    return box;
+/* Runs two sub-steps; ":back" in the second returns to the first. */
+static int page_target(void) {
+    int step = 0;
+    while (step < 2) {
+        int nav;
+        if (cfg.manual) nav = select_partition(step);
+        else nav = step == 0 ? select_disk() : select_data_size();
+        if (nav == NAV_QUIT) return nav;
+        if (nav == NAV_BACK) { if (step == 0) return nav; step--; }
+        else step++;
+    }
+    return NAV_NEXT;
 }
 
-static void on_part_mode_changed(GtkComboBox *combo, gpointer data G_GNUC_UNUSED) {
-    gboolean is_manual = (gtk_combo_box_get_active(combo) == 1);
-    gtk_widget_set_sensitive(data_size_entry, !is_manual);
-    gtk_widget_set_sensitive(root_part_combo, is_manual);
-    gtk_widget_set_sensitive(data_part_combo, is_manual);
+static int ask_text(const char *name, char *value, int (*valid)(const char *), const char *error) {
+    for (;;) {
+        char line[INPUT_LEN], prompt[INPUT_LEN + 64];
+        snprintf(prompt, sizeof(prompt), "%s [%s]: ", name, value);
+        int nav = prompt_line(prompt, line, sizeof(line), 0);
+        if (nav != NAV_NEXT) return nav;
+        if (!*line) snprintf(line, sizeof(line), "%s", value);
+        if (valid(line)) { memcpy(value, line, INPUT_LEN); return NAV_NEXT; }
+        printf("%s\n", error);
+    }
 }
 
-static GtkWidget *build_partition_page(void) {
-    GtkWidget *box = page_container();
-    GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title), "<span size='large' weight='bold'>Partition Layout</span>");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
-    gtk_box_pack_start(GTK_BOX(box), title, FALSE, FALSE, 6);
-
-    GtkWidget *r_mode = labeled_row(box, "Install mode");
-    part_mode_combo = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(part_mode_combo), "Erase entire disk (automatic)");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(part_mode_combo), "Manual partitions (dual-boot)");
-    gtk_combo_box_set_active(GTK_COMBO_BOX(part_mode_combo), 0);
-    gtk_box_pack_start(GTK_BOX(r_mode), part_mode_combo, TRUE, TRUE, 0);
-
-    GtkWidget *r_auto = labeled_row(box, "Data partition size");
-    data_size_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(data_size_entry), "e.g. 20G (empty = half of the disk)");
-    gtk_box_pack_start(GTK_BOX(r_auto), data_size_entry, TRUE, TRUE, 0);
-
-    GtkWidget *r_manual_root = labeled_row(box, "Partition for RezzOS (/)");
-    root_part_combo = gtk_combo_box_text_new();
-    populate_partitions(GTK_COMBO_BOX_TEXT(root_part_combo), FALSE);
-    gtk_box_pack_start(GTK_BOX(r_manual_root), root_part_combo, TRUE, TRUE, 0);
-
-    GtkWidget *r_manual_data = labeled_row(box, "Data partition (/mnt/disk)");
-    data_part_combo = gtk_combo_box_text_new();
-    populate_partitions(GTK_COMBO_BOX_TEXT(data_part_combo), TRUE);
-    gtk_box_pack_start(GTK_BOX(r_manual_data), data_part_combo, TRUE, TRUE, 0);
-
-    GtkWidget *note = gtk_label_new(
-        "Manual mode: the selected partitions will be formatted. On UEFI systems an existing "
-        "EFI System Partition on the same disk is used and backed up; other systems are not touched.");
-    gtk_label_set_line_wrap(GTK_LABEL(note), TRUE);
-    gtk_label_set_xalign(GTK_LABEL(note), 0.0);
-    gtk_box_pack_start(GTK_BOX(box), note, FALSE, FALSE, 4);
-
-    g_signal_connect(part_mode_combo, "changed", G_CALLBACK(on_part_mode_changed), NULL);
-    on_part_mode_changed(GTK_COMBO_BOX(part_mode_combo), NULL);
-    return box;
+static int ask_password(const char *who, char *value) {
+    for (;;) {
+        char a[INPUT_LEN], b[INPUT_LEN], prompt[96];
+        snprintf(prompt, sizeof(prompt), "%s password%s: ", who, *value ? " (Enter = keep)" : "");
+        int nav = prompt_line(prompt, a, sizeof(a), 1);
+        if (nav == NAV_NEXT && !(*value && !*a)) {
+            snprintf(prompt, sizeof(prompt), "Confirm %s password: ", who);
+            nav = prompt_line(prompt, b, sizeof(b), 1);
+            if (nav == NAV_NEXT && (!*a || strcmp(a, b) != 0)) {
+                printf("%s passwords are empty or do not match.\n", who);
+                secure_zero(a, sizeof(a));
+                secure_zero(b, sizeof(b));
+                continue;
+            }
+            if (nav == NAV_NEXT) memcpy(value, a, sizeof(a));
+            secure_zero(b, sizeof(b));
+        }
+        secure_zero(a, sizeof(a));
+        return nav;
+    }
 }
 
-static GtkWidget *build_users_page(void) {
-    GtkWidget *box = page_container();
-    GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title), "<span size='large' weight='bold'>System &amp; User Setup</span>");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
-    gtk_box_pack_start(GTK_BOX(box), title, FALSE, FALSE, 6);
-
-    GtkWidget *r0 = labeled_row(box, "Hostname");
-    hostname_entry = gtk_entry_new();
-    gtk_entry_set_max_length(GTK_ENTRY(hostname_entry), 63);
-    gtk_entry_set_text(GTK_ENTRY(hostname_entry), "rezzos");
-    gtk_box_pack_start(GTK_BOX(r0), hostname_entry, TRUE, TRUE, 0);
-
-    GtkWidget *r1 = labeled_row(box, "Root password");
-    root_pw1 = password_entry();
-    gtk_box_pack_start(GTK_BOX(r1), root_pw1, TRUE, TRUE, 0);
-
-    GtkWidget *r2 = labeled_row(box, "Confirm root password");
-    root_pw2 = password_entry();
-    gtk_box_pack_start(GTK_BOX(r2), root_pw2, TRUE, TRUE, 0);
-
-    gtk_box_pack_start(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 4);
-
-    GtkWidget *r3 = labeled_row(box, "Username");
-    username_entry = gtk_entry_new();
-    gtk_entry_set_max_length(GTK_ENTRY(username_entry), 32);
-    gtk_entry_set_text(GTK_ENTRY(username_entry), "user");
-    gtk_box_pack_start(GTK_BOX(r3), username_entry, TRUE, TRUE, 0);
-
-    GtkWidget *r4 = labeled_row(box, "User password");
-    user_pw1 = password_entry();
-    gtk_box_pack_start(GTK_BOX(r4), user_pw1, TRUE, TRUE, 0);
-
-    GtkWidget *r5 = labeled_row(box, "Confirm user password");
-    user_pw2 = password_entry();
-    gtk_box_pack_start(GTK_BOX(r5), user_pw2, TRUE, TRUE, 0);
-    return box;
+static int page_users(void) {
+    heading("System & User Setup");
+    int step = 0;
+    while (step < 4) {
+        int nav;
+        if (step == 0)
+            nav = ask_text("Hostname", cfg.hostname, valid_hostname,
+                "Invalid hostname. Use 1-63 letters, digits or hyphens (no leading or trailing hyphen).");
+        else if (step == 1)
+            nav = ask_password("Root", cfg.root_pass);
+        else if (step == 2)
+            nav = ask_text("Username", cfg.username, valid_username,
+                "Invalid username. Use lowercase letters, digits, '_' or '-', starting with a letter or '_'\n"
+                "(max 32 characters). System names such as root, wheel or audio are reserved.");
+        else
+            nav = ask_password("User", cfg.user_pass);
+        if (nav == NAV_QUIT) return nav;
+        if (nav == NAV_BACK) { if (step == 0) return nav; step--; }
+        else step++;
+    }
+    return NAV_NEXT;
 }
 
-static GtkWidget *build_locale_page(void) {
-    GtkWidget *box = page_container();
-    GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title), "<span size='large' weight='bold'>Keyboard &amp; Font</span>");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
-    gtk_box_pack_start(GTK_BOX(box), title, FALSE, FALSE, 6);
-
-    GtkWidget *r1 = labeled_row(box, "Keyboard layout");
-    keyboard_combo = gtk_combo_box_text_new();
-    for (int i = 0; i < N_KB; i++)
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(keyboard_combo), kb_options[i].label);
-    gtk_combo_box_set_active(GTK_COMBO_BOX(keyboard_combo), 1);
-    gtk_box_pack_start(GTK_BOX(r1), keyboard_combo, TRUE, TRUE, 0);
-
-    GtkWidget *r2 = labeled_row(box, "Console font");
-    font_combo = gtk_combo_box_text_new();
-    for (int i = 0; i < N_FONT; i++)
-        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(font_combo), font_options[i].label);
-    gtk_combo_box_set_active(GTK_COMBO_BOX(font_combo), 0);
-    gtk_box_pack_start(GTK_BOX(r2), font_combo, TRUE, TRUE, 0);
-    return box;
+static int page_locale(void) {
+    int step = 0;
+    while (step < 2) {
+        int nav;
+        if (step == 0) {
+            heading("Keyboard layout");
+            for (int i = 0; i < N_ELEM(kb_options); i++) printf("  %d) %s\n", i + 1, kb_options[i].label);
+            nav = prompt_choice(N_ELEM(kb_options), cfg.kb, &cfg.kb, NULL);
+        } else {
+            heading("Console font");
+            for (int i = 0; i < N_ELEM(font_options); i++) printf("  %d) %s\n", i + 1, font_options[i].label);
+            nav = prompt_choice(N_ELEM(font_options), cfg.font, &cfg.font, NULL);
+        }
+        if (nav == NAV_QUIT) return nav;
+        if (nav == NAV_BACK) { if (step == 0) return nav; step--; }
+        else step++;
+    }
+    return NAV_NEXT;
 }
 
-static void on_confirm_toggled(GtkToggleButton *btn, gpointer data) {
-    gtk_widget_set_sensitive(GTK_WIDGET(data), gtk_toggle_button_get_active(btn));
-}
+static int page_summary(void) {
+    char d[512];
+    heading("Ready to Install");
+    if (!cfg.manual) {
+        disk_describe(cfg.disk, d, sizeof(d));
+        printf("Mode:           Erase entire disk (automatic partitioning)\n"
+               "Target disk:    %s\n"
+               "Data partition: %s\n", d, *cfg.data_size ? cfg.data_size : "half of the disk (default)");
+    } else {
+        printf("Mode:           Manual partitions (dual-boot)\n");
+    }
+    printf("Hostname:       %s\nUser account:   %s\nKeyboard:       %s\nConsole font:   %s\n",
+           cfg.hostname, cfg.username, kb_options[cfg.kb].label, font_options[cfg.font].label);
+    if (cfg.manual) {
+        part_describe(cfg.root_part, d, sizeof(d));
+        printf("\nWill be FORMATTED:\n  /          ->  %s\n", d);
+        if (strcmp(cfg.data_part, "NONE") != 0) {
+            part_describe(cfg.data_part, d, sizeof(d));
+            printf("  /mnt/disk  ->  %s\n", d);
+        }
+        printf("\nNot touched: all other partitions and the boot loaders of other systems\n"
+               "(a copy of the EFI partition is kept in /root/esp-backup).\n");
+    }
+    printf("\nWARNING: ALL DATA on the selected %s will be erased!\n",
+           cfg.manual ? "partitions" : "disk");
 
-static GtkWidget *build_summary_page(void) {
-    GtkWidget *box = page_container();
-    GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title), "<span size='large' weight='bold'>Ready to Install</span>");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
-    gtk_box_pack_start(GTK_BOX(box), title, FALSE, FALSE, 6);
-    summary_label = gtk_label_new("");
-    gtk_label_set_xalign(GTK_LABEL(summary_label), 0.0);
-    gtk_label_set_line_wrap(GTK_LABEL(summary_label), TRUE);
-    gtk_label_set_selectable(GTK_LABEL(summary_label), TRUE);
-    gtk_box_pack_start(GTK_BOX(box), summary_label, FALSE, FALSE, 0);
-    GtkWidget *warn = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(warn),
-        "<span foreground='red' weight='bold'>WARNING: ALL DATA on the selected partitions will be erased!</span>");
-    gtk_label_set_xalign(GTK_LABEL(warn), 0.0);
-    gtk_label_set_line_wrap(GTK_LABEL(warn), TRUE);
-    gtk_box_pack_start(GTK_BOX(box), warn, FALSE, FALSE, 10);
-    confirm_check = gtk_check_button_new_with_label("I understand this will erase the selected partitions");
-    g_signal_connect(confirm_check, "toggled", G_CALLBACK(on_confirm_toggled), install_btn);
-    gtk_box_pack_start(GTK_BOX(box), confirm_check, FALSE, FALSE, 0);
-    return box;
-}
-
-static GtkWidget *build_progress_page(void) {
-    GtkWidget *box = page_container();
-    GtkWidget *title = gtk_label_new(NULL);
-    gtk_label_set_markup(GTK_LABEL(title), "<span size='large' weight='bold'>Installing RezzOS…</span>");
-    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
-    gtk_box_pack_start(GTK_BOX(box), title, FALSE, FALSE, 6);
-    progress_bar = gtk_progress_bar_new();
-    gtk_box_pack_start(GTK_BOX(box), progress_bar, FALSE, FALSE, 0);
-    status_label = gtk_label_new("Waiting for backend…");
-    gtk_label_set_xalign(GTK_LABEL(status_label), 0.0);
-    gtk_box_pack_start(GTK_BOX(box), status_label, FALSE, FALSE, 0);
-    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_widget_set_vexpand(scroll, TRUE);
-    progress_view = gtk_text_view_new();
-    gtk_text_view_set_editable(GTK_TEXT_VIEW(progress_view), FALSE);
-    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(progress_view), FALSE);
-#if GTK_CHECK_VERSION(3, 16, 0)
-    gtk_text_view_set_monospace(GTK_TEXT_VIEW(progress_view), TRUE);
-#endif
-    progress_buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(progress_view));
-    gtk_container_add(GTK_CONTAINER(scroll), progress_view);
-    gtk_box_pack_start(GTK_BOX(box), scroll, TRUE, TRUE, 0);
-    GtkWidget *btnrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    reboot_btn = gtk_button_new_with_label("Reboot Now");
-    close_btn  = gtk_button_new_with_label("Close Installer");
-    gtk_widget_set_sensitive(reboot_btn, FALSE);
-    gtk_widget_set_sensitive(close_btn,  FALSE);
-    gtk_box_pack_start(GTK_BOX(btnrow), reboot_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(btnrow), close_btn,  FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), btnrow, FALSE, FALSE, 6);
-    return box;
+    char line[64];
+    tcflush(STDIN_FILENO, TCIFLUSH);         /* no accidental type-ahead */
+    for (;;) {
+        int nav = prompt_line("Type ERASE to install (:back, :quit): ", line, sizeof(line), 0);
+        if (nav != NAV_NEXT) return nav;
+        if (strcmp(line, "ERASE") == 0) break;
+    }
+    if (cfg.manual) {
+        printf("\nMake sure these are not partitions of another system (for example NixOS)\n"
+               "and not the EFI partition.\n");
+        int nav = prompt_line("Format them now? [y/N]: ", line, sizeof(line), 0);
+        if (nav != NAV_NEXT) return nav;
+        if (strcmp(line, "y") != 0 && strcmp(line, "Y") != 0 && strcmp(line, "yes") != 0) return NAV_BACK;
+    }
+    return NAV_NEXT;
 }
 
 /* ====================================================================== */
 /* Backend process handling                                               */
 /* ====================================================================== */
 
-typedef struct { GString *buf; } StreamCtx;
-
-/* Emit complete lines. Output is sanitised to valid UTF-8: raw bytes from
- * mkfs/grub/etc. could otherwise trigger GTK warnings or truncated text. */
-static void stream_emit(StreamCtx *ctx, gboolean final) {
-    for (;;) {
-        char *nl = memchr(ctx->buf->str, '\n', ctx->buf->len);
-        if (!nl) break;
-        gsize len = (gsize)(nl - ctx->buf->str) + 1;
-        gchar *chunk = g_utf8_make_valid(ctx->buf->str, (gssize)len);
-        log_append(chunk);
-        g_free(chunk);
-        g_string_erase(ctx->buf, 0, (gssize)len);
+static int write_all(int fd, const char *p, size_t n) {
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        p += w;
+        n -= (size_t)w;
     }
-    if (final && ctx->buf->len > 0) {
-        gchar *chunk = g_utf8_make_valid(ctx->buf->str, (gssize)ctx->buf->len);
-        log_append(chunk);
-        log_append("\n");
-        g_free(chunk);
-        g_string_truncate(ctx->buf, 0);
+    return 0;
+}
+
+static int write_backend_script(void) {
+    unlink(BACKEND_TMP_PATH);
+    int fd = open(BACKEND_TMP_PATH, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0700);
+    if (fd < 0) return -1;
+    backend_written = 1;
+    if (write_all(fd, backend_script, strlen(backend_script)) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
     }
+    return close(fd);
 }
 
-static void finish_installation(gboolean ok) {
-    if (install_done) return;
-    install_done = TRUE;
-    install_ok   = ok;
-    if (pulse_timer) { g_source_remove(pulse_timer); pulse_timer = 0; }
-    if (ok) {
-        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(progress_bar), 1.0);
-        gtk_label_set_text(GTK_LABEL(status_label), "Installation finished successfully.");
-        log_append("\n=== Installation finished successfully ===\n");
-        gtk_widget_set_sensitive(reboot_btn, TRUE);
-    } else {
-        gtk_label_set_text(GTK_LABEL(status_label), "Installation FAILED — see the log above.");
-        log_append("\n=== Installation FAILED — see the log above ===\n");
-    }
-    gtk_widget_set_sensitive(close_btn, TRUE);
-}
+/* Child: minimal, explicit environment. Passwords are NOT put in it. */
+static void exec_backend(void) {
+    char sectors[32];
+    unsigned long long data = 0;
+    if (!cfg.manual) parse_size_to_sectors(cfg.data_size, &data);
+    snprintf(sectors, sizeof(sectors), "%llu", data);
 
-/* Finish only after the child has exited AND all its output has been read,
- * otherwise the last (and most important) error lines could be lost. */
-static void maybe_finish(void) {
-    if (child_exited && open_streams == 0) finish_installation(child_ok);
-}
-
-static void stream_destroy(gpointer data) {
-    StreamCtx *ctx = data;
-    stream_emit(ctx, TRUE);
-    g_string_free(ctx->buf, TRUE);
-    g_free(ctx);
-    open_streams--;
-    maybe_finish();
-}
-
-static gboolean on_backend_output(GIOChannel *ch, GIOCondition cond G_GNUC_UNUSED, gpointer data) {
-    StreamCtx *ctx = data;
-    gchar tmp[4096];
-    for (;;) {
-        gsize n = 0;
-        GIOStatus st = g_io_channel_read_chars(ch, tmp, sizeof(tmp), &n, NULL);
-        if (n > 0) {
-            g_string_append_len(ctx->buf, tmp, (gssize)n);
-            stream_emit(ctx, FALSE);
-        }
-        if (st == G_IO_STATUS_NORMAL) continue;       /* drain everything, also after HUP */
-        if (st == G_IO_STATUS_AGAIN)  return G_SOURCE_CONTINUE;
-        return G_SOURCE_REMOVE;                       /* EOF or error */
-    }
-}
-
-static gboolean pulse_cb(gpointer data G_GNUC_UNUSED) {
-    gtk_progress_bar_pulse(GTK_PROGRESS_BAR(progress_bar));
-    return G_SOURCE_CONTINUE;
-}
-
-static gboolean force_finish_cb(gpointer data G_GNUC_UNUSED) {
-    /* A stray grandchild kept a pipe open: do not hang forever. */
-    if (!install_done) finish_installation(child_ok);
-    return G_SOURCE_REMOVE;
-}
-
-static gboolean force_kill_cb(gpointer data G_GNUC_UNUSED) {
-    if (backend_pid > 0) kill(-backend_pid, SIGKILL);
-    return G_SOURCE_REMOVE;
-}
-
-static void on_backend_exit(GPid pid, gint status, gpointer data G_GNUC_UNUSED) {
-    child_ok = g_spawn_check_exit_status(status, NULL);
-    child_exited = TRUE;
-    g_spawn_close_pid(pid);
-    backend_pid = 0;
-    if (quit_after_exit) { gtk_main_quit(); return; }
-    maybe_finish();
-    if (!install_done) g_timeout_add_seconds(3, force_finish_cb, NULL);
-}
-
-/* Run the backend in its own session/process group so that an abort can
- * terminate the shell AND its children (cp, mkfs, grub-install...). */
-static void backend_child_setup(gpointer data G_GNUC_UNUSED) {
-    setsid();
-}
-
-static void start_installation(void) {
-    int part_mode = gtk_combo_box_get_active(GTK_COMBO_BOX(part_mode_combo));
-    const gchar *disk        = gtk_combo_box_get_active_id(GTK_COMBO_BOX(disk_combo));
-    const gchar *manual_root = gtk_combo_box_get_active_id(GTK_COMBO_BOX(root_part_combo));
-    const gchar *manual_data = gtk_combo_box_get_active_id(GTK_COMBO_BOX(data_part_combo));
-    const gchar *data_size   = gtk_entry_get_text(GTK_ENTRY(data_size_entry));
-    const gchar *hostname    = gtk_entry_get_text(GTK_ENTRY(hostname_entry));
-    const gchar *root_pass   = gtk_entry_get_text(GTK_ENTRY(root_pw1));
-    const gchar *username    = gtk_entry_get_text(GTK_ENTRY(username_entry));
-    const gchar *user_pass   = gtk_entry_get_text(GTK_ENTRY(user_pw1));
-    int kb_idx   = clamp_idx(gtk_combo_box_get_active(GTK_COMBO_BOX(keyboard_combo)), N_KB);
-    int font_idx = clamp_idx(gtk_combo_box_get_active(GTK_COMBO_BOX(font_combo)), N_FONT);
-
-    install_started = TRUE;
-
-    guint64 data_sectors = 0;
-    GError *err = NULL;
-    if (part_mode == 0 && !parse_size_to_sectors(data_size, &data_sectors, &err)) {
-        log_fmt("Cannot parse data partition size: %s\n", err->message);
-        g_error_free(err);
-        finish_installation(FALSE);
-        return;
-    }
-
-    /* Minimal, explicit environment (do not inherit LD_PRELOAD, IFS, ENV, ...).
-     * Passwords are NOT put in the environment: they go through stdin. */
-    gchar **envp = NULL;
-    envp = g_environ_setenv(envp, "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", TRUE);
-    envp = g_environ_setenv(envp, "LC_ALL", "C", TRUE);
-    envp = g_environ_setenv(envp, "INSTALL_MODE", part_mode == 0 ? "auto" : "manual", TRUE);
-    envp = g_environ_setenv(envp, "CHOSEN_DISK",  (part_mode == 0 && disk) ? disk : "", TRUE);
-    envp = g_environ_setenv(envp, "MANUAL_ROOT",  (part_mode == 1 && manual_root) ? manual_root : "", TRUE);
-    envp = g_environ_setenv(envp, "MANUAL_DATA",  (part_mode == 1 && manual_data) ? manual_data : "NONE", TRUE);
-    envp = g_environ_setenv(envp, "CFG_HOSTNAME", hostname, TRUE);
-    envp = g_environ_setenv(envp, "CFG_USERNAME", username, TRUE);
-    envp = g_environ_setenv(envp, "CFG_KEYMAP",     kb_options[kb_idx].keymap, TRUE);
-    envp = g_environ_setenv(envp, "CFG_KEYMAP_OPT", kb_options[kb_idx].opt,    TRUE);
-    envp = g_environ_setenv(envp, "CFG_FONT",       font_options[font_idx].value, TRUE);
-    {
-        gchar *sectors_str = g_strdup_printf("%" G_GUINT64_FORMAT, data_sectors);
-        envp = g_environ_setenv(envp, "DATA_SECTORS", sectors_str, TRUE);
-        g_free(sectors_str);
-    }
+    clearenv();
+    setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    setenv("LC_ALL", "C", 1);
+    setenv("INSTALL_MODE", cfg.manual ? "manual" : "auto", 1);
+    setenv("CHOSEN_DISK", cfg.manual ? "" : cfg.disk, 1);
+    setenv("MANUAL_ROOT", cfg.manual ? cfg.root_part : "", 1);
+    setenv("MANUAL_DATA", cfg.manual ? cfg.data_part : "NONE", 1);
+    setenv("CFG_HOSTNAME", cfg.hostname, 1);
+    setenv("CFG_USERNAME", cfg.username, 1);
+    setenv("CFG_KEYMAP", kb_options[cfg.kb].keymap, 1);
+    setenv("CFG_KEYMAP_OPT", kb_options[cfg.kb].opt, 1);
+    setenv("CFG_FONT", font_options[cfg.font].value, 1);
+    setenv("DATA_SECTORS", sectors, 1);
 
     /* Run through /bin/sh explicitly: /run may be mounted noexec. */
-    gchar *argv[] = { (gchar *)"/bin/sh", (gchar *)backend_path, NULL };
-    GPid pid;
-    gint stdin_fd = -1, stdout_fd = -1, stderr_fd = -1;
-    gboolean ok = g_spawn_async_with_pipes(NULL, argv, envp,
-                                           G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_CLOEXEC_PIPES,
-                                           backend_child_setup, NULL, &pid,
-                                           &stdin_fd, &stdout_fd, &stderr_fd, &err);
-    g_strfreev(envp);
-
-    if (!ok) {
-        log_fmt("Failed to start backend: %s\n", err->message);
-        g_error_free(err);
-        finish_installation(FALSE);
-        return;
-    }
-    backend_pid = pid;
-
-    /* Hand over the passwords through stdin, then wipe our copy. */
-    {
-        gchar *secrets = g_strdup_printf("%s\n%s\n", root_pass, user_pass);
-        size_t len = strlen(secrets), off = 0;
-        while (off < len) {
-            ssize_t w = write(stdin_fd, secrets + off, len - off);
-            if (w < 0) { if (errno == EINTR) continue; break; }
-            off += (size_t)w;
-        }
-        close(stdin_fd);
-        secure_zero(secrets, len);
-        g_free(secrets);
-    }
-
-    gint fds[2] = { stdout_fd, stderr_fd };
-    open_streams = 2;
-    for (int i = 0; i < 2; i++) {
-        GIOChannel *ch = g_io_channel_unix_new(fds[i]);
-        g_io_channel_set_encoding(ch, NULL, NULL);
-        g_io_channel_set_flags(ch, G_IO_FLAG_NONBLOCK, NULL);
-        g_io_channel_set_close_on_unref(ch, TRUE);
-        StreamCtx *ctx = g_new0(StreamCtx, 1);
-        ctx->buf = g_string_new(NULL);
-        g_io_add_watch_full(ch, G_PRIORITY_DEFAULT, G_IO_IN | G_IO_HUP | G_IO_ERR,
-                            on_backend_output, ctx, stream_destroy);
-        g_io_channel_unref(ch);   /* the watch keeps its own reference */
-    }
-    g_child_watch_add(pid, on_backend_exit, NULL);
-
-    gtk_progress_bar_set_pulse_step(GTK_PROGRESS_BAR(progress_bar), 0.05);
-    pulse_timer = g_timeout_add(120, pulse_cb, NULL);
-    gtk_label_set_text(GTK_LABEL(status_label), "Installation in progress…");
+    execl("/bin/sh", "/bin/sh", BACKEND_TMP_PATH, (char *)NULL);
+    fprintf(stderr, "Failed to start backend: %s\n", strerror(errno));
+    _exit(127);
 }
 
-/* ====================================================================== */
-/* Summary / validation / navigation                                      */
-/* ====================================================================== */
+static int status_shown = 0;
 
-static void refresh_summary(void) {
-    int mode = gtk_combo_box_get_active(GTK_COMBO_BOX(part_mode_combo));
-    const gchar *disk        = gtk_combo_box_get_active_id(GTK_COMBO_BOX(disk_combo));
-    const gchar *manual_root = gtk_combo_box_get_active_id(GTK_COMBO_BOX(root_part_combo));
-    const gchar *manual_data = gtk_combo_box_get_active_id(GTK_COMBO_BOX(data_part_combo));
-    const gchar *data_size   = gtk_entry_get_text(GTK_ENTRY(data_size_entry));
-    const gchar *hostname    = gtk_entry_get_text(GTK_ENTRY(hostname_entry));
-    const gchar *username    = gtk_entry_get_text(GTK_ENTRY(username_entry));
-    int kb_idx   = clamp_idx(gtk_combo_box_get_active(GTK_COMBO_BOX(keyboard_combo)), N_KB);
-    int font_idx = clamp_idx(gtk_combo_box_get_active(GTK_COMBO_BOX(font_combo)), N_FONT);
-
-    GString *gs = g_string_new(NULL);
-    if (mode == 0) {
-        gchar *d = g_markup_escape_text(disk ? disk : "(none)", -1);
-        gchar *s = g_markup_escape_text((data_size && *data_size) ? data_size : "half of the disk (default)", -1);
-        g_string_append_printf(gs, "<b>Mode:</b> Erase entire disk %s (automatic partitioning)\n"
-                                   "<b>Data partition:</b> %s\n", d, s);
-        g_free(d); g_free(s);
-    } else {
-        g_string_append(gs, "<b>Mode:</b> Manual partitions (dual-boot)\n");
-    }
-    gchar *h = g_markup_escape_text(hostname, -1);
-    gchar *u = g_markup_escape_text(username, -1);
-    gchar *k = g_markup_escape_text(kb_options[kb_idx].label, -1);
-    gchar *f = g_markup_escape_text(font_options[font_idx].label, -1);
-    g_string_append_printf(gs, "<b>Hostname:</b> %s\n<b>User account:</b> %s\n"
-                               "<b>Keyboard:</b> %s\n<b>Console font:</b> %s", h, u, k, f);
-    g_free(h); g_free(u); g_free(k); g_free(f);
-
-    if (mode == 1) {
-        gchar *rd = manual_root ? part_describe(manual_root) : g_strdup("-");
-        gchar *rde = g_markup_escape_text(rd, -1);
-        g_string_append_printf(gs, "\n\n<b>Will be FORMATTED:</b>\n  /  →  %s", rde);
-        g_free(rd); g_free(rde);
-        if (manual_data && g_strcmp0(manual_data, "NONE") != 0) {
-            gchar *dd = part_describe(manual_data);
-            gchar *dde = g_markup_escape_text(dd, -1);
-            g_string_append_printf(gs, "\n  /mnt/disk  →  %s", dde);
-            g_free(dd); g_free(dde);
-        }
-        g_string_append(gs, "\n\n<b>Not touched:</b> all other partitions and the boot loaders of other systems "
-                            "(a copy of the EFI partition is kept in /root/esp-backup).");
-    }
-    gtk_label_set_markup(GTK_LABEL(summary_label), gs->str);
-    g_string_free(gs, TRUE);
+static void clear_status(void) {
+    if (status_shown) { fputs("\r\033[K", stdout); status_shown = 0; }
 }
 
-static gboolean validate_page(int page) {
-    if (page == PAGE_DISK) {
-        if (!gtk_combo_box_get_active_id(GTK_COMBO_BOX(disk_combo))) {
-            show_message(GTK_MESSAGE_ERROR, "No disk selected.");
-            return FALSE;
-        }
-        return TRUE;
+/* Prints backend output; control bytes are replaced so that tool output
+ * cannot send escape sequences to the terminal. */
+static void emit(char *buf, size_t n, FILE *log) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if ((c < 32 && c != '\n' && c != '\t') || c == 127) buf[i] = ' ';
     }
-    if (page == PAGE_PARTITION) {
-        int mode = gtk_combo_box_get_active(GTK_COMBO_BOX(part_mode_combo));
-        if (mode == 0) {
-            const gchar *s = gtk_entry_get_text(GTK_ENTRY(data_size_entry));
-            guint64 data = 0;
-            GError *err = NULL;
-            if (!parse_size_to_sectors(s, &data, &err)) {
-                show_message(GTK_MESSAGE_ERROR, "Invalid data partition size: %s", err->message);
-                g_error_free(err);
-                return FALSE;
-            }
-            /* Check that the root partition will be large enough (same math as the backend). */
-            const gchar *disk = gtk_combo_box_get_active_id(GTK_COMBO_BOX(disk_combo));
-            if (disk) {
-                guint64 total = disk_sectors(strrchr(disk, '/') ? strrchr(disk, '/') + 1 : disk);
-                guint64 used = ALIGN_SECTORS + (g_file_test("/sys/firmware/efi", G_FILE_TEST_IS_DIR) ? ESP_SECTORS_UEFI : 0);
-                guint64 avail = total > used ? total - used : 0;
-                if (data == 0) data = avail / 2;
-                if (avail == 0 || data + SAFETY_SECTORS >= avail ||
-                    avail - data - SAFETY_SECTORS < MIN_ROOT_SECTORS) {
-                    show_message(GTK_MESSAGE_ERROR,
-                                 "The disk is too small for this layout: the root partition needs at least 2 GB. "
-                                 "Use a smaller data partition or a larger disk.");
-                    return FALSE;
-                }
-            }
-        } else {
-            const gchar *r = gtk_combo_box_get_active_id(GTK_COMBO_BOX(root_part_combo));
-            if (!r || !g_str_has_prefix(r, "/dev/")) {
-                show_message(GTK_MESSAGE_ERROR, "Select a partition for RezzOS.");
-                return FALSE;
-            }
-            const gchar *dd = gtk_combo_box_get_active_id(GTK_COMBO_BOX(data_part_combo));
-            if (dd && g_strcmp0(dd, "NONE") != 0 && g_strcmp0(dd, r) == 0) {
-                show_message(GTK_MESSAGE_ERROR, "The data partition cannot be the same as the root partition.");
-                return FALSE;
+    clear_status();
+    fwrite(buf, 1, n, stdout);
+    if (log) { fwrite(buf, 1, n, log); fflush(log); }
+}
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/* Returns 1 if the installation succeeded. */
+static int run_installation(void) {
+    int in[2], out[2];
+    heading("Installing RezzOS");
+    if (pipe2(in, O_CLOEXEC) != 0 || pipe2(out, O_CLOEXEC) != 0) {
+        printf("Failed to start backend: %s\n", strerror(errno));
+        return 0;
+    }
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) {
+        printf("Failed to start backend: %s\n", strerror(errno));
+        return 0;
+    }
+    if (pid == 0) {
+        /* Own session: Ctrl+C reaches only the front end, and an abort can
+         * terminate the shell AND its children (cp, mkfs, grub-install...). */
+        setsid();
+        dup2(in[0], STDIN_FILENO);
+        dup2(out[1], STDOUT_FILENO);
+        dup2(out[1], STDERR_FILENO);
+        signal(SIGPIPE, SIG_DFL);
+        exec_backend();
+    }
+    close(in[0]);
+    close(out[1]);
+
+    /* Hand over the passwords through stdin, then wipe our copies. */
+    if (write_all(in[1], cfg.root_pass, strlen(cfg.root_pass)) || write_all(in[1], "\n", 1) ||
+        write_all(in[1], cfg.user_pass, strlen(cfg.user_pass)) || write_all(in[1], "\n", 1))
+        printf("Could not pass the passwords to the backend.\n");
+    close(in[1]);
+    secure_zero(cfg.root_pass, sizeof(cfg.root_pass));
+    secure_zero(cfg.user_pass, sizeof(cfg.user_pass));
+
+    int logfd = open(LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    FILE *log = logfd >= 0 ? fdopen(logfd, "w") : NULL;
+    if (log) printf("The log is also saved to %s. Press Ctrl+C to abort.\n\n", LOG_PATH);
+
+    int fd = out[0], exited = 0, status = 0, aborting = 0, asking = 0, tick = 0, at_bol = 1;
+    double start = now(), exit_time = 0, abort_time = 0;
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+
+    while (!exited || fd >= 0) {
+        struct pollfd p[2] = { { fd, POLLIN, 0 }, { asking ? STDIN_FILENO : -1, POLLIN, 0 } };
+        poll(p, 2, 200);
+
+        /* Output is held in the pipe while the abort question is on screen. */
+        while (!asking && fd >= 0) {
+            char buf[4096];
+            ssize_t n = read(fd, buf, sizeof(buf));
+            if (n > 0) { at_bol = buf[n - 1] == '\n'; emit(buf, (size_t)n, log); continue; }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EAGAIN) break;
+            close(fd);
+            fd = -1;
+        }
+
+        if (!exited && waitpid(pid, &status, WNOHANG) == pid) {
+            exited = 1;
+            exit_time = now();
+            asking = 0;
+        }
+        /* A stray grandchild kept the pipe open: do not hang forever. */
+        if (exited && fd >= 0 && now() - exit_time > 3) { close(fd); fd = -1; }
+
+        int abort_now = 0;
+        if (got_term && !aborting && !exited) { got_term = 0; abort_now = 1; }
+        if (got_int) {
+            got_int = 0;
+            if (!aborting && !exited && !asking) {
+                asking = 1;
+                clear_status();
+                tcflush(STDIN_FILENO, TCIFLUSH);
+                printf("\nInstallation is in progress. Aborting now may leave the target disk\n"
+                       "unbootable. Abort anyway? [y/N]: ");
             }
         }
-        return TRUE;
+        if (asking && (p[1].revents & (POLLIN | POLLHUP))) {
+            char line[64];
+            ssize_t n = read(STDIN_FILENO, line, sizeof(line));
+            asking = 0;
+            if (n > 0 && (line[0] == 'y' || line[0] == 'Y')) abort_now = 1;
+        }
+        if (abort_now) {
+            /* SIGTERM lets the backend unmount; SIGKILL is the last resort. */
+            asking = 0;
+            aborting = 1;
+            abort_time = now();
+            printf("\nAborting, please wait for cleanup...\n");
+            kill(-pid, SIGTERM);
+        }
+        if (aborting && !exited && now() - abort_time > 20) kill(-pid, SIGKILL);
+
+        if (!exited && !asking && at_bol && isatty(STDOUT_FILENO)) {
+            int sec = (int)(now() - start);
+            printf("\r%c Installation in progress... %02d:%02d\033[K", "|/-\\"[tick++ % 4], sec / 60, sec % 60);
+            status_shown = 1;
+        }
+        fflush(stdout);
     }
-    if (page == PAGE_USERS) {
-        const gchar *hn  = gtk_entry_get_text(GTK_ENTRY(hostname_entry));
-        const gchar *rp1 = gtk_entry_get_text(GTK_ENTRY(root_pw1));
-        const gchar *rp2 = gtk_entry_get_text(GTK_ENTRY(root_pw2));
-        const gchar *un  = gtk_entry_get_text(GTK_ENTRY(username_entry));
-        const gchar *up1 = gtk_entry_get_text(GTK_ENTRY(user_pw1));
-        const gchar *up2 = gtk_entry_get_text(GTK_ENTRY(user_pw2));
-        const gchar *msg = NULL;
-        if (!valid_hostname(hn))
-            msg = "Invalid hostname. Use 1-63 letters, digits or hyphens (no leading or trailing hyphen).";
-        else if (!*rp1 || strcmp(rp1, rp2) != 0)
-            msg = "Root passwords are empty or do not match.";
-        else if (!valid_username(un))
-            msg = "Invalid username. Use lowercase letters, digits, '_' or '-', starting with a letter or '_' "
-                  "(max 32 characters). System names such as root, wheel or audio are reserved.";
-        else if (!*up1 || strcmp(up1, up2) != 0)
-            msg = "User passwords are empty or do not match.";
-        if (msg) { show_message(GTK_MESSAGE_ERROR, "%s", msg); return FALSE; }
-        return TRUE;
+    clear_status();
+
+    int ok = !aborting && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    const char *msg = ok ? "\n=== Installation finished successfully ===\n"
+                         : "\n=== Installation FAILED — see the log above ===\n";
+    fputs(msg, stdout);
+    if (log) { fputs(msg, log); fclose(log); }
+    return ok;
+}
+
+static int run_command(const char *cmd, const char *arg) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        execlp(cmd, cmd, arg, (char *)NULL);
+        _exit(127);
     }
-    return TRUE;
+    int st = 0;
+    if (pid < 0) return 0;
+    while (waitpid(pid, &st, 0) < 0)
+        if (errno != EINTR) return 0;
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
-static void show_page(int page) {
-    current_page = page;
-    gtk_stack_set_visible_child_name(GTK_STACK(stack), page_names[page]);
-    gtk_widget_set_visible(back_btn,    page > PAGE_WELCOME && page < PAGE_PROGRESS);
-    gtk_widget_set_visible(next_btn,    page < PAGE_SUMMARY);
-    gtk_widget_set_visible(install_btn, page == PAGE_SUMMARY);
-    if (page == PAGE_SUMMARY) {
-        refresh_summary();
-        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(confirm_check), FALSE);
-        gtk_widget_set_sensitive(install_btn, FALSE);
-    }
-}
-
-static void on_back_clicked(GtkButton *b G_GNUC_UNUSED, gpointer d G_GNUC_UNUSED) {
-    if (current_page > PAGE_WELCOME && !install_started) show_page(current_page - 1);
-}
-
-static void on_next_clicked(GtkButton *b G_GNUC_UNUSED, gpointer d G_GNUC_UNUSED) {
-    if (current_page >= PAGE_SUMMARY) return;
-    if (!validate_page(current_page)) return;
-    show_page(current_page + 1);
-}
-
-static gboolean confirm_manual_format(void) {
-    if (gtk_combo_box_get_active(GTK_COMBO_BOX(part_mode_combo)) != 1) return TRUE;
-    const gchar *root = gtk_combo_box_get_active_id(GTK_COMBO_BOX(root_part_combo));
-    const gchar *data = gtk_combo_box_get_active_id(GTK_COMBO_BOX(data_part_combo));
-    gchar *rd = root ? part_describe(root) : g_strdup("?");
-    gchar *dd = (data && g_strcmp0(data, "NONE") != 0) ? part_describe(data) : NULL;
-    GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(window), GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_YES_NO,
-        "These partitions will be FORMATTED and all data on them will be lost:\n\n  /  :  %s%s%s\n\n"
-        "Make sure this is not a partition of another system (for example NixOS) and not the EFI partition.\n"
-        "Continue?",
-        rd, dd ? "\n  /mnt/disk  :  " : "", dd ? dd : "");
-    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_NO);
-    gint r = gtk_dialog_run(GTK_DIALOG(dlg));
-    gtk_widget_destroy(dlg);
-    g_free(rd); g_free(dd);
-    return r == GTK_RESPONSE_YES;
-}
-
-static void on_install_clicked(GtkButton *b G_GNUC_UNUSED, gpointer d G_GNUC_UNUSED) {
-    if (install_started) return;
-    if (!confirm_manual_format()) return;
-    /* Disable the button immediately: no double start. */
-    gtk_widget_set_sensitive(install_btn, FALSE);
-    show_page(PAGE_PROGRESS);
-    start_installation();
-}
-
-static void on_reboot_clicked(GtkButton *b G_GNUC_UNUSED, gpointer d G_GNUC_UNUSED) {
-    if (!install_done || !install_ok) return;
-    GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(window), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION,
-                                            GTK_BUTTONS_YES_NO, "Reboot now?");
-    gint r = gtk_dialog_run(GTK_DIALOG(dlg));
-    gtk_widget_destroy(dlg);
-    if (r != GTK_RESPONSE_YES) return;
+static void offer_reboot(void) {
+    char line[16];
+    got_int = got_term = 0;
+    tcflush(STDIN_FILENO, TCIFLUSH);
+    if (prompt_line("Reboot now? [y/N]: ", line, sizeof(line), 0) != NAV_NEXT) return;
+    if (line[0] != 'y' && line[0] != 'Y') return;
     sync();
-    gboolean started;
-    if (g_file_test("/run/systemd/system", G_FILE_TEST_IS_DIR))
-        started = g_spawn_command_line_async("systemctl reboot", NULL);
+    struct stat st;
+    int started;
+    if (stat("/run/systemd/system", &st) == 0 && S_ISDIR(st.st_mode))
+        started = run_command("systemctl", "reboot");
     else
-        started = g_spawn_command_line_async("reboot", NULL) ||
-                  g_spawn_command_line_async("/sbin/reboot", NULL);
-    if (!started)
-        show_message(GTK_MESSAGE_ERROR, "Could not run the reboot command. Please reboot manually.");
+        started = run_command("reboot", NULL) || run_command("/sbin/reboot", NULL);
+    if (!started) printf("Could not run the reboot command. Please reboot manually.\n");
 }
 
-static void on_close_clicked(GtkButton *b G_GNUC_UNUSED, gpointer d G_GNUC_UNUSED) {
-    gtk_main_quit();
-}
-
-static gboolean on_delete_event(GtkWidget *w G_GNUC_UNUSED, GdkEvent *e G_GNUC_UNUSED, gpointer d G_GNUC_UNUSED) {
-    if (install_started && !install_done && backend_pid > 0) {
-        GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(window), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-            GTK_MESSAGE_WARNING, GTK_BUTTONS_YES_NO,
-            "Installation is in progress. Aborting now may leave the target disk unbootable. Abort anyway?");
-        gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_NO);
-        gint r = gtk_dialog_run(GTK_DIALOG(dlg));
-        gtk_widget_destroy(dlg);
-        if (r != GTK_RESPONSE_YES) return TRUE;
-        /* Stop the whole process group, then wait for the backend's cleanup
-         * (unmounts) to finish before quitting. SIGKILL as a last resort. */
-        quit_after_exit = TRUE;
-        gtk_widget_set_sensitive(window, FALSE);
-        kill(-backend_pid, SIGTERM);
-        g_timeout_add_seconds(20, force_kill_cb, NULL);
-        return TRUE;
-    }
-    gtk_main_quit();
-    return FALSE;
-}
+/* ====================================================================== */
+/* Main                                                                   */
+/* ====================================================================== */
 
 int main(int argc, char *argv[]) {
+    if (argc > 1) {
+        int help = strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0;
+        fprintf(help ? stdout : stderr,
+                "Usage: %s [-h|--help]\nInteractive installer for RezzOS. Run as root.\n", argv[0]);
+        return help ? 0 : 2;
+    }
+    if (geteuid() != 0) {
+        fprintf(stderr, "rezzinstall must be run as root.\n");
+        return 1;
+    }
+    if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &saved_tio) != 0) {
+        fprintf(stderr, "rezzinstall needs an interactive terminal.\n");
+        return 1;
+    }
+    have_tio = 1;
+
+    int lock = open(LOCK_PATH, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
+        fprintf(stderr, "Cannot lock %s: is another installer already running?\n", LOCK_PATH);
+        return 1;
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;        /* no SA_RESTART: prompts must wake up */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    signal(SIGQUIT, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
-    gtk_init(&argc, &argv);
-    if (getuid() != 0) {
-        GtkWidget *dlg = gtk_message_dialog_new(NULL, GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
-                                                "rezzinstall must be run as root.");
-        gtk_dialog_run(GTK_DIALOG(dlg)); gtk_widget_destroy(dlg); return 1;
+    atexit(cleanup);
+
+    if (write_backend_script() != 0) {
+        fprintf(stderr, "Cannot deploy backend %s: %s\n", BACKEND_TMP_PATH, strerror(errno));
+        return 1;
     }
-    GError *err = NULL;
-    if (!write_backend_script(&err)) {
-        GtkWidget *dlg = gtk_message_dialog_new(NULL, GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
-                                                "Cannot deploy backend: %s", err->message);
-        gtk_dialog_run(GTK_DIALOG(dlg)); gtk_widget_destroy(dlg); g_error_free(err); return 1;
+
+    static int (*const pages[])(void) = {
+        page_welcome, page_mode, page_target, page_users, page_locale, page_summary
+    };
+    int page = 0;
+    while (page < N_ELEM(pages)) {
+        int nav = pages[page]();
+        if (nav == NAV_QUIT) {
+            printf("Installer closed. Nothing was changed.\n");
+            return 1;
+        }
+        if (nav == NAV_BACK) { if (page > 0) page--; }
+        else page++;
     }
-    atexit(remove_backend_script);
 
-    window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(window), "RezzOS Installer");
-    gtk_window_set_default_size(GTK_WINDOW(window), 680, 600);
-    gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_CENTER);
-    g_signal_connect(window, "delete-event", G_CALLBACK(on_delete_event), NULL);
-
-    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_container_add(GTK_CONTAINER(window), vbox);
-
-    stack = gtk_stack_new();
-    gtk_stack_set_transition_type(GTK_STACK(stack), GTK_STACK_TRANSITION_TYPE_SLIDE_LEFT_RIGHT);
-    gtk_widget_set_vexpand(stack, TRUE);
-    gtk_box_pack_start(GTK_BOX(vbox), stack, TRUE, TRUE, 0);
-
-    /* The buttons must exist before the summary page is built (it references install_btn). */
-    GtkWidget *btnbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_container_set_border_width(GTK_CONTAINER(btnbar), 10);
-    back_btn    = gtk_button_new_with_label("Back");
-    next_btn    = gtk_button_new_with_label("Next");
-    install_btn = gtk_button_new_with_label("Install");
-    g_signal_connect(back_btn,    "clicked", G_CALLBACK(on_back_clicked),    NULL);
-    g_signal_connect(next_btn,    "clicked", G_CALLBACK(on_next_clicked),    NULL);
-    g_signal_connect(install_btn, "clicked", G_CALLBACK(on_install_clicked), NULL);
-    gtk_box_pack_end(GTK_BOX(btnbar), next_btn,    FALSE, FALSE, 0);
-    gtk_box_pack_end(GTK_BOX(btnbar), install_btn, FALSE, FALSE, 0);
-    gtk_box_pack_end(GTK_BOX(btnbar), back_btn,    FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(vbox), btnbar, FALSE, FALSE, 0);
-
-    gtk_stack_add_named(GTK_STACK(stack), build_welcome_page(),   page_names[PAGE_WELCOME]);
-    gtk_stack_add_named(GTK_STACK(stack), build_disk_page(),      page_names[PAGE_DISK]);
-    gtk_stack_add_named(GTK_STACK(stack), build_partition_page(), page_names[PAGE_PARTITION]);
-    gtk_stack_add_named(GTK_STACK(stack), build_users_page(),     page_names[PAGE_USERS]);
-    gtk_stack_add_named(GTK_STACK(stack), build_locale_page(),    page_names[PAGE_LOCALE]);
-    gtk_stack_add_named(GTK_STACK(stack), build_summary_page(),   page_names[PAGE_SUMMARY]);
-    gtk_stack_add_named(GTK_STACK(stack), build_progress_page(),  page_names[PAGE_PROGRESS]);
-
-    g_signal_connect(reboot_btn, "clicked", G_CALLBACK(on_reboot_clicked), NULL);
-    g_signal_connect(close_btn,  "clicked", G_CALLBACK(on_close_clicked),  NULL);
-
-    gtk_widget_show_all(window);
-    show_page(PAGE_WELCOME);
-    gtk_main();
+    if (!run_installation()) return 1;
+    offer_reboot();
     return 0;
 }

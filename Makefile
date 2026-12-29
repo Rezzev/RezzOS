@@ -8,12 +8,13 @@ GTK_EXISTS := $(shell $(PKG_CONFIG) --exists gtk+-3.0 2>/dev/null && echo 1 || e
 X11_EXISTS := $(shell $(PKG_CONFIG) --exists x11 xft 2>/dev/null && echo 1 || echo 0)
 
 STATIC_BINS = $(BINDIR)/setconsolefont $(BINDIR)/swap-offset $(BINDIR)/rtop
-GTK_BINS = $(BINDIR)/rezzconfig $(BINDIR)/rcomp $(BINDIR)/rezzinstall $(BINDIR)/rezzabout
+INSTALLER_BINS = $(BINDIR)/rezzinstall
+GTK_BINS = $(BINDIR)/rezzconfig $(BINDIR)/rcomp $(BINDIR)/rezzabout
 X11_BINS = $(BINDIR)/rterm
 
-.PHONY: all static-tools gtk-tools x11-tools install build run clean
+.PHONY: all static-tools installer-tools gtk-tools x11-tools install build run clean
 
-ALL_TARGETS = static-tools
+ALL_TARGETS = static-tools installer-tools
 ifeq ($(GTK_EXISTS),1)
 ALL_TARGETS += gtk-tools
 endif
@@ -24,6 +25,8 @@ endif
 all: $(ALL_TARGETS)
 
 static-tools: $(STATIC_BINS)
+
+installer-tools: $(INSTALLER_BINS)
 
 gtk-tools: $(GTK_BINS)
 
@@ -49,7 +52,7 @@ $(BINDIR)/rcomp: src/rcomp.c | $(BINDIR)
 	chmod +x $@
 
 $(BINDIR)/rezzinstall: src/rezzinstall.c | $(BINDIR)
-	$(CC) $(CFLAGS) $< $(shell $(PKG_CONFIG) --cflags --libs gtk+-3.0) -o $@
+	$(CC) $(CFLAGS) $< -o $@
 	chmod +x $@
 
 $(BINDIR)/rtop: src/rtop.c | $(BINDIR)

@@ -17,37 +17,34 @@ if has('termguicolors')
   set termguicolors
 endif
 
-
 syntax on
 filetype plugin indent on
-
 
 set number
 set cursorline
 
-" Белый фон и черный текст
-set background=light
+set background=dark
 highlight clear
 if exists("syntax_on")
   syntax reset
 endif
 
-highlight Normal       ctermfg=16  ctermbg=231 guifg=#000000 guibg=#ffffff
-highlight NonText      ctermfg=245 ctermbg=231 guifg=#888888 guibg=#ffffff
-highlight SpecialKey   ctermfg=245 ctermbg=231 guifg=#888888 guibg=#ffffff
-highlight EndOfBuffer  ctermfg=231 ctermbg=231 guifg=#ffffff guibg=#ffffff
+" Основные цвета
+highlight Normal       ctermfg=231 ctermbg=16  guifg=#ffffff guibg=#000000
+highlight NonText      ctermfg=240 ctermbg=16  guifg=#585858 guibg=#000000
+highlight SpecialKey   ctermfg=240 ctermbg=16  guifg=#585858 guibg=#000000
+highlight EndOfBuffer  ctermfg=16  ctermbg=16  guifg=#000000 guibg=#000000
 
-highlight Cursor       ctermfg=231 ctermbg=16  guifg=#ffffff guibg=#000000
+highlight Cursor       ctermfg=16  ctermbg=231 guifg=#000000 guibg=#ffffff
 
-highlight CursorLine   cterm=NONE  ctermbg=254 guibg=#eeeeee
-highlight CursorLineNr cterm=bold  ctermfg=16  ctermbg=254 gui=bold guifg=#000000 guibg=#eeeeee
-highlight LineNr       ctermfg=242 ctermbg=231 guifg=#666666 guibg=#ffffff
+highlight CursorLine   cterm=NONE  ctermbg=234 guibg=#1c1c1c
+highlight CursorLineNr cterm=bold  ctermfg=231 ctermbg=234 gui=bold guifg=#ffffff guibg=#1c1c1c
+highlight LineNr       ctermfg=244 ctermbg=16  guifg=#808080 guibg=#000000
 
+highlight Visual       ctermfg=231 ctermbg=24  guifg=#ffffff guibg=#005f87
+highlight Search       ctermfg=16  ctermbg=220 guifg=#000000 guibg=#ffd700
 
-highlight Visual       ctermfg=16  ctermbg=153 guifg=#000000 guibg=#cceeff
-highlight Search       ctermfg=16  ctermbg=227 guifg=#000000 guibg=#fff176
-
-
+" Локальные переопределения
 if filereadable("/etc/vim/vimrc.local")
   source /etc/vim/vimrc.local
 endif

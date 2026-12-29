@@ -1,4 +1,4 @@
-<?xml version="1.0"?>
+?xml version="1.0"?>
 <JWM>
 
     <!-- Options for program groups. -->
@@ -67,7 +67,7 @@
     <!-- Virtual Desktops -->
     <Desktops width="4" height="1">
         <!-- Обои рабочего стола (нативный фоновый рисунок JWM). -->
-        <Background type="scale">/usr/share/wallpaper.jpg</Background>
+        <Background type="scale">/usr/share/wallpaper.png</Background>
     </Desktops>
 
     <!-- Double click speed (in milliseconds) -->
