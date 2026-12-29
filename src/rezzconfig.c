@@ -842,7 +842,7 @@ on_kb_launch_external(GtkButton *b, gpointer d)
     log_clear();
     if (g_file_test("/usr/bin/rezzkeymap", G_FILE_TEST_IS_EXECUTABLE)) {
         GError *error = NULL;
-        if (!g_spawn_command_line_async("st -e /usr/bin/rezzkeymap", &error)) {
+        if (!g_spawn_command_line_async("rterm -e /usr/bin/rezzkeymap", &error)) {
             log_appendf("Failed to launch rezzkeymap: %s", error->message);
             g_error_free(error);
         }

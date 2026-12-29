@@ -207,7 +207,7 @@ MAIN_GUI="libsm-1.2.4-r4.apk xz-libs-5.8.3-r0.apk dbus-x11-1.14.10-r1.apk dbus-l
 MAIN_PACKAGES="ca-certificates-20261020-r0.apk libeconf-0.6.3-r0.apk zstd-libs-1.5.6-r0.apk xz-libs-5.8.3-r0.apk ncurses-terminfo-base-6.4_p20240420-r2.apk dhcpcd-10.0.6-r1.apk libncursesw-6.4_p20240420-r2.apk libevent-2.1.12-r7.apk tmux-3.4-r1.apk readline-8.2.10-r0.apk bash-5.2.26-r0.apk dropbear-2024.85-r0.apk dropbear-ssh-2024.85-r0.apk zlib-1.3.2-r0.apk musl-dev-1.2.5-r4.apk musl-1.2.5-r4.apk make-4.4.1-r2.apk lua5.3-5.3.6-r6.apk lua5.3-libs-5.3.6-r6.apk linenoise-1.0-r5.apk syslinux-6.04_pre1-r15.apk e2fsprogs-1.47.0-r5.apk e2fsprogs-libs-1.47.0-r5.apk libcom_err-1.47.0-r5.apk dosfstools-4.2-r2.apk sfdisk-2.40.1-r1.apk libfdisk-2.40.1-r1.apk libsmartcols-2.40.1-r1.apk device-mapper-libs-2.03.23-r3.apk grub-2.12-r5.apk grub-bios-2.12-r5.apk grub-efi-2.12-r5.apk alsa-lib-1.2.11-r0.apk alsa-utils-1.2.11-r1.apk alsa-ucm-conf-1.2.11-r1.apk libformw-6.4_p20240420-r2.apk libmenuw-6.4_p20240420-r2.apk libpanelw-6.4_p20240420-r2.apk fftw-single-libs-3.3.10-r5.apk"
 COMM_GUI="mtdev-1.1.6-r3.apk libinput-libs-1.25.0-r0.apk xorg-server-common-21.1.14-r0.apk xrdb-1.2.2-r0.apk jwm-2.4.3-r0.apk libevdev-1.13.1-r0.apk setxkbmap-1.3.4-r0.apk xinit-1.4.2-r1.apk libxcvt-0.1.2-r0.apk xmodmap-1.0.11-r1.apk xorg-server-21.1.14-r0.apk xf86-video-fbdev-0.5.0-r6.apk xf86-video-vesa-2.6.0-r4.apk librsvg-2.58.5-r0.apk xauth-1.1.3-r0.apk xf86-input-libinput-1.4.0-r1.apk libxfont2-2.0.6-r4.apk"
 COMMUNITY_PACKAGES="runit-2.1.2-r7.apk neatvi-15-r0.apk sudo-1.9.15_p5-r0.apk iwd-2.17-r0.apk exfatprogs-1.2.2-r0.apk "
-EDGE_COMMUNITY_PACKAGES="gtksourceview-3.24.11-r4.apk"
+EDGE_COMMUNITY_PACKAGES="gtksourceview-3.24.11-r5.apk"
 FIRMWARE_PACKAGES="linux-firmware-ath10k-20240811-r0.apk linux-firmware-rtlwifi-20240811-r0.apk"
 
 fetch_missing_apk() {
@@ -304,7 +304,7 @@ rm -rf "$ROOTFS_DIR/lib/firmware/ath10k/WCN3990/hw1.0/qcm2290"
 
 step "Installing GUI apps and dependencies using apk.static"
 if [ ! -s "$CACHE_DIR/apk-tools-static.apk" ]; then
-    wget -q "http://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/apk-tools-static-2.14.4-r1.apk" -O "$CACHE_DIR/apk-tools-static.apk" || true
+    wget -q "https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/apk-tools-static-2.14.15-r0.apk" -O "$CACHE_DIR/apk-tools-static.apk" || true
 fi
 tar -xzf "$CACHE_DIR/apk-tools-static.apk" sbin/apk.static 2>/dev/null || true
 
@@ -342,7 +342,10 @@ rm -f "$ROOTFS_DIR/usr/bin/font" "$ROOTFS_DIR/usr/bin/rezzfont" "$ROOTFS_DIR/bin
 [ -d "$ROOTFS_DIR/usr" ] && chmod -R u+w "$ROOTFS_DIR/usr" 2>/dev/null || true
 cp -a "$REPO_DIR/usr/"* "$ROOTFS_DIR/usr/" 2>/dev/null || true
 cp -a "$REPO_DIR/etc/"* "$ROOTFS_DIR/etc/" 2>/dev/null || true
-[ -d "$REPO_DIR/root" ] && cp -a "$REPO_DIR/root/"* "$ROOTFS_DIR/root/" 2>/dev/null || true
+if [ -d "$REPO_DIR/root" ]; then
+    mkdir -p "$ROOTFS_DIR/root"
+    cp -a "$REPO_DIR/root/." "$ROOTFS_DIR/root/" 2>/dev/null || true
+fi
 
 # Compile the setconsolefont helper.
 #
@@ -389,7 +392,7 @@ if [ -f "$REPO_DIR/src/rcomp.c" ]; then
         log "Compiling rcomp"
         gcc -O2 -Wall -Wextra "$REPO_DIR/src/rcomp.c" \
             $(pkg-config --cflags --libs gtk+-3.0) \
-            -lX11 -lXcomposite -lXdamage -lXfixes -lXrender \
+            -lX11 -lXcomposite -lXdamage -lXfixes -lXrender -lm \
             -o "$ROOTFS_DIR/usr/bin/rcomp"
         chmod +x "$ROOTFS_DIR/usr/bin/rcomp"
     else
@@ -448,8 +451,8 @@ fi
 cp -f "$CACHE_DIR/rezzview-musl" "$ROOTFS_DIR/usr/bin/rezzview"
 chmod +x "$ROOTFS_DIR/usr/bin/rezzview"
 
-APK_URL="https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/apk-tools-static-2.14.13-r0.apk"
-APK_FILE="$CACHE_DIR/apk-tools-static-2.14.13-r0.apk"
+APK_URL="https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/apk-tools-static-2.14.15-r0.apk"
+APK_FILE="$CACHE_DIR/apk-tools-static-2.14.15-r0.apk"
 
 if [ ! -f "$APK_FILE" ]; then
     echo "Downloading apk-tools-static..."
@@ -491,13 +494,13 @@ if [ -f "$ROOTFS_DIR/usr/bin/neatvi" ]; then
     ln -sf /usr/bin/neatvi "$ROOTFS_DIR/usr/bin/vi" 2>/dev/null || true
 fi
 
-# Make xinitrc executable and alias xterm to st
+# Make xinitrc executable and alias xterm to rterm
 if [ -f "$ROOTFS_DIR/etc/X11/xinit/xinitrc" ]; then
     chmod +x "$ROOTFS_DIR/etc/X11/xinit/xinitrc" 2>/dev/null || true
     [ ! -f "$ROOTFS_DIR/root/.xinitrc" ] && cp -f "$ROOTFS_DIR/etc/X11/xinit/xinitrc" "$ROOTFS_DIR/root/.xinitrc" 2>/dev/null || true
 fi
 [ -f "$ROOTFS_DIR/root/.xinitrc" ] && chmod +x "$ROOTFS_DIR/root/.xinitrc" 2>/dev/null || true
-[ -f "$ROOTFS_DIR/usr/bin/st" ] && ln -sf /usr/bin/st "$ROOTFS_DIR/usr/bin/xterm" 2>/dev/null || true
+[ -f "$ROOTFS_DIR/usr/bin/rterm" ] && ln -sf /usr/bin/rterm "$ROOTFS_DIR/usr/bin/xterm" 2>/dev/null || true
 
 # Ensure font management tool symlinks exist
 [ -f "$ROOTFS_DIR/usr/bin/font" ] && ln -sf /usr/bin/font "$ROOTFS_DIR/bin/font" 2>/dev/null || true

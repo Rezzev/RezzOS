@@ -1,0 +1,88 @@
+name: Build RezzOS ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      rebuild_kernel:
+        description: "Собрать ядро Linux 6.6.40 из исходников (дольше)"
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-iso-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-iso:
+    name: Build rezzos.iso
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build ISO in Alpine 3.20 container
+        env:
+          REBUILD_KERNEL: ${{ github.event.inputs.rebuild_kernel == 'true' }}
+        run: |
+          if [ "$REBUILD_KERNEL" = "true" ]; then
+            KERNEL_ANSWER=n
+            FORCE_REBUILD_KERNEL=1
+          else
+            KERNEL_ANSWER=y
+            FORCE_REBUILD_KERNEL=0
+          fi
+
+          docker run --rm \
+            -e KERNEL_ANSWER="$KERNEL_ANSWER" \
+            -e FORCE_REBUILD_KERNEL="$FORCE_REBUILD_KERNEL" \
+            -v "$PWD:/workspace" \
+            -w /workspace \
+            alpine:3.20 sh -euxc '
+              printf "%s\n" \
+                "https://dl-cdn.alpinelinux.org/alpine/v3.20/main" \
+                "https://dl-cdn.alpinelinux.org/alpine/v3.20/community" \
+                > /etc/apk/repositories
+
+              apk add --no-cache \
+                bash build-base ca-certificates coreutils findutils \
+                cpio e2fsprogs fakeroot pkgconf qemu-img \
+                wget tar gzip bzip2 xz file gawk diffutils \
+                flex bison perl bc linux-headers openssl-dev elfutils-dev \
+                grub grub-bios grub-efi xorriso mtools \
+                gtk+3.0-dev libx11-dev libxft-dev libxcomposite-dev \
+                libxdamage-dev libxfixes-dev libxrender-dev \
+                gtksourceview-dev
+
+              printf "%s\n" "$KERNEL_ANSWER" | bash ./build.sh
+
+              test -s rezzos.iso
+              chmod 0644 rezzos.iso
+            '
+
+      - name: Verify ISO
+        run: |
+          test -s rezzos.iso
+          ls -lh rezzos.iso rootfs.cpio.gz bzImage
+          file rezzos.iso
+          sha256sum rezzos.iso | tee rezzos.iso.sha256
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rezzos-iso
+          path: |
+            rezzos.iso
+            rezzos.iso.sha256
+          if-no-files-found: error
+          retention-days: 30

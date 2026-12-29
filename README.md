@@ -54,7 +54,9 @@ This setup provides a lightweight package management approach with compatibility
 ### Key binds
 
 
-**super+d** - rofi
+**super+d** - dmenu
+
+**ctrl+alt+t** - terminal (rterm)
 
 **super+q** or **alt-f4** - close window
 

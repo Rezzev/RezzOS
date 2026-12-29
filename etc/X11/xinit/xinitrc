@@ -1,12 +1,18 @@
 #!/bin/sh
-export DISPLAY=:0
+export DISPLAY="${DISPLAY:-:0}"
+
+# Ensure dbus machine-id exists (needed for GTK apps)
+mkdir -p /var/lib/dbus 2>/dev/null || true
+if command -v dbus-uuidgen >/dev/null 2>&1; then
+    dbus-uuidgen --ensure 2>/dev/null || true
+fi
 
 # Start dbus if available
 if [ -x /usr/bin/dbus-launch ]; then
     eval $(dbus-launch --sh-syntax --exit-with-session)
 fi
 
-# Configure keyboard layout
+# Configure keyboard layout from the saved keymap (rezzkeymap)
 LAYOUT="us,ru"
 TOGGLE="grp:alt_shift_toggle,grp_led:scroll"
 if [ -f /etc/keymap.conf ]; then
@@ -22,5 +28,9 @@ if command -v setxkbmap >/dev/null 2>&1; then
         setxkbmap -layout "$LAYOUT" -option "" 2>/dev/null || true
     fi
 fi
-rcomp &
+
+if command -v rcomp >/dev/null 2>&1; then
+    rcomp &
+fi
+
 exec jwm -f /etc/system.jwmrc
