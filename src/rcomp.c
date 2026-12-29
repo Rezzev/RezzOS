@@ -126,7 +126,7 @@ static const char default_config[] =
 "\n"
 "[general]\n"
 "fps = 60                  # max repaint rate (1..240)\n"
-"background = \"#181820\"    # colour where no window is drawn\n"
+"background = \"#000000\"    # fallback colour when no wallpaper is set\n"
 "\n"
 "[shadow]\n"
 "enabled = true\n"
@@ -181,7 +181,7 @@ static void config_defaults(Config *c)
 {
     memset(c, 0, sizeof *c);
     c->fps = 60;
-    c->bg[0] = 0x18 / 255.0; c->bg[1] = 0x18 / 255.0; c->bg[2] = 0x20 / 255.0;
+    c->bg[0] = 0; c->bg[1] = 0; c->bg[2] = 0;
     c->shadow = 1; c->sh_radius = 18; c->sh_dx = 0; c->sh_dy = 8;
     c->sh_opacity = 0.5;
     c->op_active = 1.0; c->op_inactive = 1.0; c->op_transition_ms = 120;
@@ -513,11 +513,12 @@ static Display *dpy;
 static int scr;
 static Window root, overlay, sel_win;
 static Picture root_pic, buf_pic;
-static Pixmap buf;
+static Picture root_bg_pic;
+static Pixmap buf, root_bg_pmap;
 static XRenderPictFormat *root_fmt;
-static int root_w, root_h;
+static int root_w, root_h, root_bg_w, root_bg_h;
 static int damage_ev, damage_err;
-static Atom a_opacity, a_active, a_wm_state, a_type;
+static Atom a_opacity, a_active, a_wm_state, a_type, a_rootpmap;
 static Atom type_atoms[T_COUNT];
 static Win *wins;
 static XserverRegion damage;        /* accumulated screen damage, None = clean */
@@ -915,6 +916,55 @@ static void make_buffer(void)
     buf_pic = XRenderCreatePicture(dpy, buf, root_fmt, 0, NULL);
 }
 
+/*
+ * Desktop wallpaper is stored by the window manager (JWM) in the root
+ * window's _XROOTPMAP_ID pixmap.  Compositing the overlay replaces the
+ * root window, so pick that pixmap up and paint it underneath the client
+ * windows instead of covering it with a solid colour.
+ */
+static void refresh_root_bg(void)
+{
+    Atom type = None;
+    int fmt = 0;
+    unsigned long n = 0, after = 0;
+    unsigned char *data = NULL;
+    Pixmap pm = None;
+
+    if (XGetWindowProperty(dpy, root, a_rootpmap, 0, 1, False, XA_PIXMAP,
+                           &type, &fmt, &n, &after, &data) == Success && data) {
+        if (type == XA_PIXMAP && fmt == 32 && n == 1)
+            pm = (Pixmap)(*(unsigned long *)data);
+        XFree(data);
+    }
+
+    if (pm == root_bg_pmap && (root_bg_pic || pm == None))
+        return;
+
+    if (root_bg_pic) {
+        XRenderFreePicture(dpy, root_bg_pic);
+        root_bg_pic = 0;
+    }
+    root_bg_pmap = pm;
+    root_bg_w = root_bg_h = 0;
+
+    if (pm == None)
+        return;
+
+    Window r;
+    int x, y;
+    unsigned int w = 0, h = 0, bw = 0, depth = 0;
+    if (XGetGeometry(dpy, pm, &r, &x, &y, &w, &h, &bw, &depth) &&
+        w > 0 && h > 0) {
+        root_bg_pic = XRenderCreatePicture(dpy, pm, root_fmt, 0, NULL);
+        if (root_bg_pic) {
+            root_bg_w = (int)w;
+            root_bg_h = (int)h;
+            return;
+        }
+    }
+    root_bg_pmap = None;
+}
+
 /* ===================================================================== */
 /*  Window lifecycle                                                     */
 /* ===================================================================== */
@@ -1027,6 +1077,13 @@ static void paint(void)
 
     XRenderColor bg = premul(cfg.bg, 1.0);
     XRenderFillRectangle(dpy, PictOpSrc, buf_pic, &bg, 0, 0, root_w, root_h);
+
+    if (root_bg_pic) {
+        int bw = root_bg_w < root_w ? root_bg_w : root_w;
+        int bh = root_bg_h < root_h ? root_bg_h : root_h;
+        XRenderComposite(dpy, PictOpSrc, root_bg_pic, None, buf_pic,
+                         0, 0, 0, 0, 0, 0, bw, bh);
+    }
 
     for (Win *w = wins; w; w = w->next) {
         if (!visible(w) || w->cur <= 0.001) continue;
@@ -1347,7 +1404,10 @@ static void handle_event(XEvent *ev)
         Atom at = ev->xproperty.atom;
         Window id = ev->xproperty.window;
         if (id == root) {
-            if (at == a_active) {
+            if (at == a_rootpmap) {
+                refresh_root_bg();
+                damage_all();
+            } else if (at == a_active) {
                 Window a = read_active();
                 if (a == active_win) break;
                 active_win = a;
@@ -1475,6 +1535,7 @@ int main(int argc, char **argv)
 
     a_opacity  = XInternAtom(dpy, "_NET_WM_WINDOW_OPACITY", False);
     a_active   = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+    a_rootpmap = XInternAtom(dpy, "_XROOTPMAP_ID", False);
     a_wm_state = XInternAtom(dpy, "WM_STATE", False);
     a_type     = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
     for (int t = 1; t < T_COUNT; t++) {
@@ -1508,6 +1569,7 @@ int main(int argc, char **argv)
     XCompositeRedirectSubwindows(dpy, root, CompositeRedirectManual);
     XSelectInput(dpy, root, SubstructureNotifyMask | ExposureMask |
                             StructureNotifyMask | PropertyChangeMask);
+    refresh_root_bg();
     Window r, p, *children;
     unsigned int n;
     if (XQueryTree(dpy, root, &r, &p, &children, &n)) {

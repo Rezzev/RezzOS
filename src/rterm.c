@@ -1,7 +1,7 @@
 /*
- * rterm — минимальный терминал для X11 (Xlib + Xft), без лишних зависимостей.
+ * rterm: a minimal terminal for X11 (Xlib + Xft) with no extra dependencies.
  *
- * Сборка (Linux, glibc/musl):
+ * Build (Linux, glibc/musl):
  *   cc -O2 -s -o rterm rterm.c $(pkg-config --cflags --libs x11 xft) -lutil
  */
 #define _GNU_SOURCE
@@ -36,26 +36,28 @@
 #include <time.h>
 #include <unistd.h>
 
-#define DEF 0xFF000000u /* "цвет по умолчанию" */
-#define FRAME_MS 16     /* не перерисовываем чаще ~60 раз/с */
+#define DEF 0xFF000000u /* "default color" */
+#define FRAME_MS 16     /* redraw no more than ~60 times per second */
 
 typedef struct { uint32_t c, fg, bg; uint8_t a; } Cell;
 enum { A_BOLD = 1, A_UL = 2, A_REV = 4 };
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-/* ───────────────────────────── конфигурация ───────────────────────────── */
+/* ───────────────────────────── configuration ───────────────────────────── */
 
 static struct {
     char font[128], shell[128], title[64];
-    int cols, rows, pad, scrollback;
+    int width, height; /* window size in pixels */
+    int cols, rows;    /* size in characters; if > 0, overrides width/height */
+    int pad, scrollback;
     double opacity;
     uint32_t fg, bg, cursor, pal[256];
 } cfg = {
     .font = "monospace:size=11", .title = "rterm",
-    .cols = 100, .rows = 30, .pad = 4, .scrollback = 2000,
-    .opacity = 0.92,
-    .fg = 0xe6edf3, .bg = 0x0d1117, .cursor = 0x58a6ff,
+    .width = 640, .height = 480, .pad = 4, .scrollback = 2000,
+    .opacity = 1.0,
+    .fg = 0xffffff, .bg = 0x000000, .cursor = 0xffffff,
 };
 
 /* GitHub Dark ANSI palette */
@@ -77,25 +79,28 @@ static void init_palette(void) {
 
 static void write_default(FILE *f) {
     fprintf(f,
-        "# rterm — конфигурация\n"
-        "# Строки вида  ключ = значение. Цвета: #rrggbb\n\n"
-        "# Шрифт в формате fontconfig (например: JetBrains Mono:size=12)\n"
+        "# rterm configuration\n"
+        "# Lines have the form  key = value. Colors: #rrggbb\n\n"
+        "# Font in fontconfig format (for example: JetBrains Mono:size=12)\n"
         "font = %s\n"
-        "# Оболочка (пусто = $SHELL)\n"
+        "# Shell (empty = $SHELL)\n"
         "shell =\n"
         "title = %s\n\n"
-        "# Размер окна в символах и отступ в пикселях\n"
-        "columns = %d\n"
-        "rows = %d\n"
+        "# Window size and padding in pixels\n"
+        "width = %d\n"
+        "height = %d\n"
         "padding = %d\n"
+        "# Optional size in characters (overrides width/height)\n"
+        "# columns = 80\n"
+        "# rows = 24\n"
         "opacity = %.2f\n\n"
-        "# Строк истории прокрутки (0 = выключить)\n"
+        "# Scrollback history lines (0 = disabled)\n"
         "scrollback = %d\n\n"
         "foreground = #%06x\n"
         "background = #%06x\n"
         "cursor = #%06x\n\n"
-        "# Палитра: 0-7 обычные, 8-15 яркие\n",
-        cfg.font, cfg.title, cfg.cols, cfg.rows, cfg.pad, cfg.opacity, cfg.scrollback,
+        "# Palette: 0-7 normal, 8-15 bright\n",
+        cfg.font, cfg.title, cfg.width, cfg.height, cfg.pad, cfg.opacity, cfg.scrollback,
         cfg.fg, cfg.bg, cfg.cursor);
     for (int i = 0; i < 16; i++) fprintf(f, "color%d = #%06x\n", i, base16[i]);
 }
@@ -124,7 +129,7 @@ static void load_config(void) {
     snprintf(path, sizeof path, "%s/rterm.conf", dir);
 
     FILE *f = fopen(path, "r");
-    if (!f) { /* первый запуск: создаём каталог и конфиг по умолчанию */
+    if (!f) { /* first run: create the directory and the default config */
         char parent[400];
         snprintf(parent, sizeof parent, "%s", dir);
         char *s = strrchr(parent, '/');
@@ -146,6 +151,8 @@ static void load_config(void) {
         if (!strcmp(k, "font")) snprintf(cfg.font, sizeof cfg.font, "%s", v);
         else if (!strcmp(k, "shell")) snprintf(cfg.shell, sizeof cfg.shell, "%s", v);
         else if (!strcmp(k, "title")) snprintf(cfg.title, sizeof cfg.title, "%s", v);
+        else if (!strcmp(k, "width")) cfg.width = atoi(v) > 0 ? clampi(atoi(v), 1, 16384) : cfg.width;
+        else if (!strcmp(k, "height")) cfg.height = atoi(v) > 0 ? clampi(atoi(v), 1, 16384) : cfg.height;
         else if (!strcmp(k, "columns")) cfg.cols = atoi(v) > 0 ? atoi(v) : cfg.cols;
         else if (!strcmp(k, "rows")) cfg.rows = atoi(v) > 0 ? atoi(v) : cfg.rows;
         else if (!strcmp(k, "padding")) cfg.pad = atoi(v) >= 0 ? atoi(v) : cfg.pad;
@@ -161,7 +168,7 @@ static void load_config(void) {
     fclose(f);
 }
 
-/* ───────────────────────────── состояние терминала ───────────────────────────── */
+/* ───────────────────────────── terminal state ───────────────────────────── */
 
 static Cell *scr, *main_buf, *alt_buf;
 static int cols, rows, cx, cy, top, bot, scx, scy, acx, acy;
@@ -171,7 +178,7 @@ static uint8_t cur_a;
 static int pty = -1;
 static int dirty, sb_off, sel_on, focused = 1;
 
-/* история прокрутки: кольцо строк, пустой хвост каждой строки обрезан */
+/* scrollback: a ring of lines, with the empty tail of each line trimmed */
 static Cell **hist;
 static int *hlen, hmax, hcount, hhead;
 
@@ -184,7 +191,7 @@ static void ptywrite(const char *s, int n) {
     }
 }
 
-/* ввод пользователя: возвращает вид к «живому» экрану */
+/* user input: returns the view to the live screen */
 static void kput(const char *s, int n) {
     if (sb_off) { sb_off = 0; dirty = 1; }
     ptywrite(s, n);
@@ -203,7 +210,7 @@ static void hist_push(const Cell *row, int n) {
     else n = 0;
     hlen[i] = n;
     hhead = (hhead + 1) % hmax;
-    if (sb_off > 0 && sb_off < hcount) sb_off++; /* вид не «уплывает» при новом выводе */
+    if (sb_off > 0 && sb_off < hcount) sb_off++; /* keep the view in place while new output arrives */
 }
 
 static void hist_clear(void) {
@@ -251,7 +258,7 @@ static void newline(void) {
     else if (cy < rows - 1) cy++;
 }
 
-/* DEC Special Graphics (ESC ( 0): символы 0x60..0x7e → рамки */
+/* DEC Special Graphics (ESC ( 0): characters 0x60..0x7e -> line drawing */
 static const uint32_t gfxmap[31] = {
     0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0, 0x00B1,
     0x2424, 0x240B, 0x2518, 0x2510, 0x250C, 0x2514, 0x253C, 0x23BA,
@@ -294,7 +301,7 @@ static void reset_term(void) {
     fill(0, rows * cols);
 }
 
-/* ───────────────────────────── парсер эскейп-последовательностей ───────────────────────────── */
+/* ───────────────────────────── escape sequence parser ───────────────────────────── */
 
 enum { S_G, S_ESC, S_CSI, S_OSC, S_OSCE, S_SKIP, S_CS };
 static int st = S_G;
@@ -355,12 +362,12 @@ static void modes(int on) {
 
 static void csi(unsigned char f) {
     if (inter) return;
-    /* приватные последовательности (CSI > m, CSI ? u и т.п.) не должны выполняться как обычные */
+    /* private sequences (CSI > m, CSI ? u, etc.) must not run as regular ones */
     if (priv && f != 'h' && f != 'l') return;
 #define P(i, d) ((i) < np && par[i] > 0 ? par[i] : (d))
     int n = P(0, 1);
     char buf[32];
-    /* отложенный перенос строки сбрасывается только командами, двигающими курсор */
+    /* a pending line wrap is reset only by commands that move the cursor */
     if (!strchr("mhlnscJKX", f)) wrap_pending = 0;
     switch (f) {
     case 'A': cy = clampi(cy - n, 0, rows - 1); break;
@@ -497,7 +504,7 @@ static void feed(unsigned char b) {
     else control(b);
 }
 
-/* ───────────────────────────── X11: отрисовка ───────────────────────────── */
+/* ───────────────────────────── X11: rendering ───────────────────────────── */
 
 static Visual *vis;
 static Colormap cmap;
@@ -511,7 +518,7 @@ static XIM xim;
 static XIC xic;
 static Atom a_utf8, a_clip, a_targets, a_paste, a_wmdel;
 
-/* выделение */
+/* selection */
 static int sel_drag, sax, say, sbx, sby;
 static char *seltext;
 
@@ -567,7 +574,7 @@ static void draw(void) {
                 XftDrawString32(xd, &fg, (c.a & A_BOLD) ? fbold : font, px, py + font->ascent, &chr, 1);
             }
             if (c.a & A_UL) { getcol(f, &fg); XftDrawRect(xd, &fg, px, py + chh - 1, cw, 1); }
-            if (here && !focused) { /* контур курсора в неактивном окне */
+            if (here && !focused) { /* cursor outline in an unfocused window */
                 getcol(cfg.cursor, &fg);
                 XftDrawRect(xd, &fg, px, py, cw, 1);
                 XftDrawRect(xd, &fg, px, py + chh - 1, cw, 1);
@@ -580,7 +587,7 @@ static void draw(void) {
     XFlush(dpy);
 }
 
-/* ───────────────────────────── размеры ───────────────────────────── */
+/* ───────────────────────────── sizing ───────────────────────────── */
 
 static Cell *mkbuf(int c, int r) {
     Cell *b = malloc(sizeof(Cell) * c * r);
@@ -606,7 +613,7 @@ static void resize(int nc, int nr) {
     if (nr < 1) nr = 1;
     if (nc == cols && nr == rows) return;
     int shift = (!alt && cy >= nr) ? cy - nr + 1 : 0;
-    /* строки, вытолкнутые сверху при уменьшении окна, уходят в историю */
+    /* lines pushed off the top when the window shrinks go to scrollback */
     for (int i = 0; i < shift && i < rows; i++) hist_push(&main_buf[i * cols], cols);
     main_buf = remap(main_buf, cols, rows, nc, nr, shift);
     alt_buf = remap(alt_buf, cols, rows, nc, nr, 0);
@@ -619,6 +626,17 @@ static void resize(int nc, int nr) {
     if (sb_off > hcount) sb_off = hcount;
     struct winsize ws = {rows, cols, cols * cw, rows * chh};
     if (pty >= 0) ioctl(pty, TIOCSWINSZ, &ws);
+}
+
+/* Size hints. The base size includes the leftover pixels that do not fit a
+ * whole cell, so the window manager does not shrink e.g. a 640x480 window. */
+static void fill_size_hints(XSizeHints *sh) {
+    int rw = winw - 2 * cfg.pad, rh = winh - 2 * cfg.pad;
+    sh->flags |= PResizeInc | PBaseSize | PMinSize;
+    sh->width_inc = cw; sh->height_inc = chh;
+    sh->base_width = 2 * cfg.pad + (rw > 0 ? rw % cw : 0);
+    sh->base_height = 2 * cfg.pad + (rh > 0 ? rh % chh : 0);
+    sh->min_width = sh->base_width + cw; sh->min_height = sh->base_height + chh;
 }
 
 static void newpix(void) {
@@ -634,7 +652,7 @@ static void view_scroll(int d) {
     if (n != sb_off) { sb_off = n; sel_on = 0; dirty = 1; }
 }
 
-/* ───────────────────────────── выделение / буфер обмена ───────────────────────────── */
+/* ───────────────────────────── selection / clipboard ───────────────────────────── */
 
 static int utf8enc(uint32_t c, char *o) {
     if (c < 0x80) { o[0] = c; return 1; }
@@ -668,7 +686,7 @@ static void paste(Atom which) {
 }
 
 static void on_selection_notify(XSelectionEvent *e) {
-    if (e->property == None) { /* владелец не умеет UTF-8 — пробуем обычную строку */
+    if (e->property == None) { /* the owner does not support UTF-8, try a plain string */
         if (e->target == a_utf8) XConvertSelection(dpy, e->selection, XA_STRING, a_paste, win, CurrentTime);
         return;
     }
@@ -676,7 +694,7 @@ static void on_selection_notify(XSelectionEvent *e) {
     if (XGetWindowProperty(dpy, win, a_paste, 0, 1 << 20, True, AnyPropertyType, &t, &f, &n, &rem, &d) == Success && d) {
         for (unsigned long i = 0; i < n; i++) {
             if (d[i] == '\n') d[i] = '\r';
-            else if (bracket && d[i] == 27) d[i] = ' '; /* нельзя выйти из bracketed paste */
+            else if (bracket && d[i] == 27) d[i] = ' '; /* prevent escaping from bracketed paste */
         }
         if (bracket) kput("\033[200~", 6);
         kput((char *)d, (int)n);
@@ -701,7 +719,7 @@ static void on_selection_request(XSelectionRequestEvent *r) {
     XSendEvent(dpy, r->requestor, True, 0, (XEvent *)&s);
 }
 
-/* ───────────────────────────── клавиатура ───────────────────────────── */
+/* ───────────────────────────── keyboard ───────────────────────────── */
 
 static const struct { KeySym k; char t; int n; } keys[] = {
     {XK_Up, 'A', 0}, {XK_Down, 'B', 0}, {XK_Right, 'C', 0}, {XK_Left, 'D', 0},
@@ -756,10 +774,7 @@ static void load_fonts(int scrn, double delta) {
 static void zoom_font(double delta) {
     load_fonts(DefaultScreen(dpy), delta);
     XSizeHints *sh = XAllocSizeHints();
-    sh->flags = PResizeInc | PBaseSize | PMinSize;
-    sh->width_inc = cw; sh->height_inc = chh;
-    sh->base_width = 2 * cfg.pad; sh->base_height = 2 * cfg.pad;
-    sh->min_width = sh->base_width + cw; sh->min_height = sh->base_height + chh;
+    fill_size_hints(sh);
     XSetWMNormalHints(dpy, win, sh);
     XFree(sh);
     resize((winw - 2 * cfg.pad) / cw, (winh - 2 * cfg.pad) / chh);
@@ -839,7 +854,7 @@ int main(int argc, char **argv) {
         if (!hist || !hlen) hmax = 0;
     }
 
-    if (!(dpy = XOpenDisplay(NULL))) { fprintf(stderr, "rterm: не удалось открыть дисплей\n"); return 1; }
+    if (!(dpy = XOpenDisplay(NULL))) { fprintf(stderr, "rterm: cannot open display\n"); return 1; }
     int scrn = DefaultScreen(dpy);
     XVisualInfo vinfo;
     if (XMatchVisualInfo(dpy, scrn, 32, TrueColor, &vinfo)) {
@@ -853,11 +868,13 @@ int main(int argc, char **argv) {
     }
 
     load_fonts(scrn, 0.0);
-    if (!font) { fprintf(stderr, "rterm: шрифт не найден\n"); return 1; }
+    if (!font) { fprintf(stderr, "rterm: font not found\n"); return 1; }
 
-    cols = cfg.cols; rows = cfg.rows;
-    winw = cols * cw + 2 * cfg.pad;
-    winh = rows * chh + 2 * cfg.pad;
+    /* window size: in characters if set in the config, otherwise in pixels */
+    winw = cfg.cols > 0 ? cfg.cols * cw + 2 * cfg.pad : cfg.width;
+    winh = cfg.rows > 0 ? cfg.rows * chh + 2 * cfg.pad : cfg.height;
+    cols = clampi((winw - 2 * cfg.pad) / cw, 1, 10000);
+    rows = clampi((winh - 2 * cfg.pad) / chh, 1, 10000);
 
     XftColor bgc;
     getcol_a(cfg.bg, bg_alpha(), &bgc);
@@ -873,11 +890,9 @@ int main(int argc, char **argv) {
     newpix();
 
     XSizeHints *sh = XAllocSizeHints();
-    sh->flags = PSize | PResizeInc | PBaseSize | PMinSize;
+    sh->flags = PSize;
     sh->width = winw; sh->height = winh;
-    sh->width_inc = cw; sh->height_inc = chh;
-    sh->base_width = 2 * cfg.pad; sh->base_height = 2 * cfg.pad;
-    sh->min_width = sh->base_width + cw; sh->min_height = sh->base_height + chh;
+    fill_size_hints(sh);
     XClassHint ch = {"rterm", "Rterm"};
     Xutf8SetWMProperties(dpy, win, cfg.title, cfg.title, NULL, 0, sh, NULL, &ch);
     XFree(sh);
@@ -902,7 +917,7 @@ int main(int argc, char **argv) {
     scr = main_buf;
     top = 0; bot = rows - 1;
 
-    /* запускаем оболочку в pty */
+    /* start the shell in a pty */
     struct winsize ws = {rows, cols, winw, winh};
     pid_t pid = forkpty(&pty, NULL, NULL, &ws);
     if (pid < 0) { perror("forkpty"); return 1; }
@@ -918,12 +933,12 @@ int main(int argc, char **argv) {
             if (!sh2 || !*sh2) sh2 = "/bin/sh";
             execlp(sh2, sh2, (char *)NULL);
         }
-        perror("rterm: не удалось запустить программу"); /* виден в окне терминала */
+        perror("rterm: failed to start program"); /* visible in the terminal window */
         sleep(5);
         _exit(127);
     }
 
-    draw(); /* первый кадр: pixmap не должен содержать мусор при Expose */
+    draw(); /* first frame: the pixmap must not contain garbage on Expose */
     XMapWindow(dpy, win);
 
     int xfd = ConnectionNumber(dpy);
@@ -957,7 +972,7 @@ int main(int argc, char **argv) {
                 } else if (e.xbutton.button == Button2) paste(XA_PRIMARY);
                 else if (e.xbutton.button == Button4 || e.xbutton.button == Button5) {
                     int up = e.xbutton.button == Button4;
-                    if (alt) { /* на альт. экране колесо → стрелки */
+                    if (alt) { /* on the alternate screen the wheel sends arrows */
                         char s[8];
                         snprintf(s, sizeof s, appcur ? "\033O%c" : "\033[%c", up ? 'A' : 'B');
                         for (int i = 0; i < 3; i++) ptywrite(s, (int)strlen(s));
@@ -1001,7 +1016,7 @@ int main(int argc, char **argv) {
         if (FD_ISSET(pty, &fds)) {
             ssize_t n = read(pty, rb, sizeof rb);
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break; /* оболочка завершилась */
+            if (n <= 0) break; /* the shell has exited */
             for (ssize_t i = 0; i < n; i++) feed(rb[i]);
             if (!sel_drag) sel_on = 0;
             dirty = 1;

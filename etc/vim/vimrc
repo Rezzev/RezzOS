@@ -1,0 +1,42 @@
+" RezzOS Vim configuration
+
+set nocompatible
+set encoding=utf-8
+set fileencoding=utf-8
+set backspace=indent,eol,start
+set history=1000
+set ruler
+set showcmd
+set showmode
+set wildmenu
+set autoindent
+set laststatus=2
+set scrolloff=3
+set incsearch
+
+" Syntax highlighting and filetype detection
+syntax on
+filetype plugin indent on
+
+" Line numbers and current line highlighting
+set number
+set cursorline
+
+" White background with black text and a black block cursor
+set background=light
+colorscheme default
+
+highlight Normal ctermfg=Black ctermbg=White guifg=Black guibg=White
+highlight Cursor ctermfg=White ctermbg=Black guifg=White guibg=Black
+highlight CursorLine cterm=NONE ctermbg=LightGray guibg=#eeeeee
+highlight CursorLineNr cterm=bold ctermfg=Black ctermbg=LightGray gui=bold guifg=Black guibg=#eeeeee
+highlight LineNr ctermfg=DarkGray ctermbg=White guifg=#666666 guibg=White
+highlight Visual ctermfg=Black ctermbg=LightGray guifg=Black guibg=#cceeff
+highlight Search ctermfg=Black ctermbg=Yellow guifg=Black guibg=#fff176
+highlight NonText ctermfg=DarkGray guifg=#999999
+highlight SpecialKey ctermfg=DarkGray guifg=#999999
+
+" Optional per-machine overrides
+if filereadable("/etc/vim/vimrc.local")
+    source /etc/vim/vimrc.local
+endif
