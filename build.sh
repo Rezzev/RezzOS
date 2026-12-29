@@ -369,9 +369,9 @@ fi
 
 # Compile rezzconfig (GTK3 control-center — replaces the old shell text
 # menu entirely: network, hostname, font, keyboard, swap, services,
-# users, packages, install, power, all in one binary). Same linking
-# situation as rezzbrowser/rezzinstall: dynamic against gtk+3.0, so it
-# needs the "gtk+3.0" package already installed into ROOTFS_DIR above.
+# users, packages, install, power, all in one binary). Dynamic against
+# gtk+3.0, so it needs the "gtk+3.0" package already installed into
+# ROOTFS_DIR above.
 #
 # Needs gtk+3.0-dev and pkgconfig on the build host:
 #   apk add gtk+3.0-dev pkgconfig
@@ -401,17 +401,13 @@ if [ -f "$REPO_DIR/src/rcomp.c" ]; then
 fi
 
 
+# Standalone command-line installer: no GTK or X11 dependencies.
 if [ -f "$REPO_DIR/src/rezzinstall.c" ]; then
-    if pkg-config --exists gtk+-3.0 2>/dev/null; then
-        log "Compiling installer"
-        gcc -O2 -Wall -Wextra "$REPO_DIR/src/rezzinstall.c" \
-            $(pkg-config --cflags --libs gtk+-3.0) \
-            -o "$ROOTFS_DIR/usr/bin/rezzinstall"
-        chmod +x "$ROOTFS_DIR/usr/bin/rezzinstall"
-        ln -sf rezzinstall "$ROOTFS_DIR/usr/bin/installer" 2>/dev/null || true
-    else
-        echo "Skipping installer: install gtk+3.0-dev pkgconfig to build it" >&2
-    fi
+    log "Compiling installer"
+    gcc -O2 -Wall -Wextra "$REPO_DIR/src/rezzinstall.c" \
+        -o "$ROOTFS_DIR/usr/bin/rezzinstall"
+    chmod +x "$ROOTFS_DIR/usr/bin/rezzinstall"
+    ln -sf rezzinstall "$ROOTFS_DIR/usr/bin/installer" 2>/dev/null || true
 fi
 
 if [ -f "$REPO_DIR/src/rezzabout.c" ]; then
