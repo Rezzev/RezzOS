@@ -33,8 +33,6 @@ The project is under active development. Some features may change or contain bug
 
 ## Screenshots
 
-> Place screenshots in [`docs/screenshots/`](docs/screenshots/) using the filenames shown below. The images will appear here automatically once the files are added.
-
 | Desktop | Terminal |
 | --- | --- |
 | ![RezzOS desktop](docs/screenshots/desktop.png) | ![RezzOS terminal](docs/screenshots/terminal.png) |
