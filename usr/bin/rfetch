@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# rfetch: минималистичный системный fetch
+shopt -s extglob nullglob
+
+LOGO_PATH=/usr/share/rezzfetch/logo
+
+. /etc/os-release 2>/dev/null
+
+# если LOGO_PATH это папка: ищем лого по ID дистрибутива, иначе берём первый файл
+if [[ -d $LOGO_PATH ]]; then
+    for f in "$LOGO_PATH/${ID:-linux}" "$LOGO_PATH/${ID:-linux}.txt" "$LOGO_PATH"/*; do
+        [[ -f $f ]] && { LOGO_PATH=$f; break; }
+    done
+fi
+
+# читаем лого, убирая цветовые коды
+logo=()
+width=0
+if [[ -f $LOGO_PATH && -r $LOGO_PATH ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line//$'\e['*([0-9;])m/}
+        line=${line//$'\t'/    }
+        logo+=("$line")
+        (( ${#line} > width )) && width=${#line}
+    done < "$LOGO_PATH"
+fi
+
+# аптайм
+read -r up _ < /proc/uptime
+up=${up%.*}
+uptime="$((up / 3600))h $((up % 3600 / 60))m"
+
+# память
+while read -r key val _; do
+    case $key in
+        MemTotal:)     total=$val ;;
+        MemAvailable:) avail=$val ;;
+    esac
+done < /proc/meminfo
+memory="$(((total - avail) / 1024)) / $((total / 1024)) MiB"
+
+blue=$'\e[1;34m'
+reset=$'\e[0m'
+user=${USER:-$(id -un)}
+host=${HOSTNAME:-$(uname -n)}
+
+info=(
+    "${blue}${user}@${host}${reset}"
+    "os      ${PRETTY_NAME:-Linux}"
+    "kernel  $(uname -r)"
+    "uptime  $uptime"
+    "shell   ${SHELL##*/}"
+    "memory  $memory"
+)
+
+# вывод: лого слева, информация справа
+rows=${#info[@]}
+(( ${#logo[@]} > rows )) && rows=${#logo[@]}
+gap=$(( width ? 3 : 0 ))
+
+for ((i = 0; i < rows; i++)); do
+    line=${logo[i]}
+    printf '%s%*s%s\n' "$line" $((width - ${#line} + gap)) '' "${info[i]}"
+done

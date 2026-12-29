@@ -1,2 +1,2 @@
 #!/bin/bash
-rterm -e bash -c "neofetch; echo; read -r -p 'Нажмите Enter для выхода...'"
+rterm -e bash -c "rfetch; echo; read -r -p 'Enter for exit...'"
