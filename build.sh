@@ -523,6 +523,10 @@ if [ -f "$ROOTFS_DIR/usr/bin/sudo" ]; then
     [ -f "$ROOTFS_DIR/etc/sudoers" ] && chmod 0440 "$ROOTFS_DIR/etc/sudoers" 2>/dev/null || true
 fi
 
+# Xorg.wrap must stay setuid root: startx is launched by the unprivileged
+# user from the gui service and needs root rights to open /dev/tty0.
+[ -f "$ROOTFS_DIR/usr/libexec/Xorg.wrap" ] && chmod 4755 "$ROOTFS_DIR/usr/libexec/Xorg.wrap" 2>/dev/null || true
+
 # Ensure power management command symlinks exist across sbin and bin
 ln -sf /usr/bin/shutdown "$ROOTFS_DIR/sbin/shutdown" 2>/dev/null || true
 ln -sf /usr/bin/poweroff "$ROOTFS_DIR/sbin/poweroff" 2>/dev/null || true
