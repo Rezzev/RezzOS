@@ -27,7 +27,7 @@ The project is under active development. Some features may change or contain bug
 - **GTK3 control center** — graphical system configuration with `rezzconfig`.
 - **Alpine package compatibility** — APK package management configured against the Alpine 3.20 repositories.
 - **Service management** — runit services managed with `rsv` and a small `systemctl` compatibility wrapper.
-- **Hardware and network helpers** — Wi-Fi (`rezzwifi`), USB disks (`rezzusb`), audio (`rezzaudio`), timezone (`rezztz`), diagnostics (`rezzdoctor`, `rezzhw`), and user management (`rezzuser`).
+- **Hardware and network helpers** — Wi-Fi with `iwd`/`dhcpcd` and `rezzwifi`, USB disks (`rezzusb`), audio (`rezzaudio`), timezone (`rezztz`), diagnostics (`rezzdoctor`, `rezzhw`), and user management (`rezzuser`).
 - **Live and disk-installed workflows** — bootable ISO with a live environment and an on-disk installer, plus persistent state on a data disk.
 - **Reproducible build automation** — single `build.sh` pipeline, `Makefile` helpers, and a GitHub Actions workflow that produces `rezzos.iso`.
 
@@ -40,13 +40,6 @@ The project is under active development. Some features may change or contain bug
 | Control Center | Installer |
 | --- | --- |
 | ![RezzOS control center](docs/screenshots/settings.png) | ![RezzOS installer](docs/screenshots/installer.png) |
-
-Expected files:
-
-- `docs/screenshots/desktop.png`
-- `docs/screenshots/terminal.png`
-- `docs/screenshots/settings.png`
-- `docs/screenshots/installer.png`
 
 ## Core components
 
@@ -86,7 +79,7 @@ Default accounts in the live image:
 | User | Password | Notes |
 | --- | --- | --- |
 | `root` | `rezzos` | System administrator |
-| `user` | `rezzos` | Default desktop user; member of `wheel`, `audio`, `video`, and `input` |
+| `user` | `rezzos` | Default desktop user; member of `wheel`, `audio`, `video`, `input`, and `netdev` |
 
 Change the default passwords after installing the system:
 
@@ -101,7 +94,8 @@ Useful first steps:
 help        # list RezzOS commands
 config      # open the graphical control center (rezzconfig)
 rezzconfig  # same control center
-rezzinstall # install RezzOS to a disk/SSD (no GTK required)
+sudo rezzinstall # install RezzOS to a disk/SSD (no GTK required)
+rezzwifi    # manage Wi-Fi (or use the desktop menu)
 rezzdoctor  # check system health and persistent storage
 ```
 
@@ -129,12 +123,14 @@ The desktop is intentionally minimal:
 - Window title bars are hidden for all applications.
 - Wallpaper is rendered by JWM natively.
 - The session starts through [`etc/X11/xinit/xinitrc`](etc/X11/xinit/xinitrc): D-Bus, keyboard layout, then JWM.
+- Right-clicking the desktop opens an application menu with **Wi-Fi**, **Control Center**, **Install RezzOS**, and **Terminal**.
 - Vim is the default editor (`EDITOR`/`VISUAL` in `/etc/profile`) with a RezzOS configuration in [`etc/vim/vimrc`](etc/vim/vimrc). Nano, Vi/neatvi, and tmux are also available.
 
 ### Key bindings
 
 | Shortcut | Action |
 | --- | --- |
+| Right-click desktop | Open application menu (Wi-Fi, Control Center, Install RezzOS, Terminal) |
 | `Super + D` | Open application launcher (`dmenu_run`) |
 | `Ctrl + Alt + T` | Open `rterm` terminal |
 | `Super + Q` / `Alt + F4` | Close the focused window |
@@ -231,7 +227,7 @@ apk info <package>
 apk del <package>
 ```
 
-Installed packages are restored on live boots from persistent storage when available; the build itself installs its dependency set from `dl_cache/`.
+Packages installed in a live session live in the RAM root filesystem and do not survive a reboot. On an installed system, `apk` works normally on the target root filesystem. To include a package in the live image, add it to `build.sh`; the build itself installs its dependency set from `dl_cache/`.
 
 ## Services
 
@@ -248,7 +244,7 @@ rsv enable <service>
 rsv disable <service>
 ```
 
-Available service scripts include `audio`, `dbus`, `dhcpcd`, `dropbear`, `gui`, `iwd`, `network`, `ntpd`, `syslogd`, `tty1`–`tty4`, `ttyS0`, and `usbmount`.
+Available service scripts include `audio`, `dbus`, `dhcpcd`, `dropbear`, `gui`, `iwd`, `network`, `ntpd`, `syslogd`, `tty1`–`tty4`, `ttyS0`, and `usbmount`. `iwd` and `dhcpcd` are enabled by default; `dhcpcd` only manages Wi-Fi interfaces (`wl*`), while wired interfaces are configured by `init` with `udhcpc` or a saved static configuration.
 
 On live systems, enabled services and configuration can be persisted to `/mnt/disk` when a suitable ext4 data disk is available. On installed systems, `/mnt/disk` and swap are mounted through `/etc/fstab`.
 
@@ -259,7 +255,6 @@ A live RezzOS session runs from an in-memory root filesystem. When a compatible 
 - user accounts, passwords, and home directories;
 - saved Wi-Fi profiles;
 - enabled services;
-- packages and installed software;
 - hostname, keyboard layout, timezone, console font;
 - swap file and network settings.
 
@@ -306,14 +301,16 @@ Download RezzOS kernel? (y/n):
 - Answer `y` to download the prebuilt `bzImage`.
 - Answer `n` to skip the download and use an existing `bzImage`, or to build the kernel from source if none is present.
 
+For non-interactive builds, set `KERNEL_ANSWER=y` or `KERNEL_ANSWER=n`. Set `FORCE_REBUILD_KERNEL=1` to always rebuild the kernel from the current `kernel.config` (this takes precedence over the download prompt and cache).
+
 The build runs these stages:
 
 1. Download/build BusyBox 1.36.1.
-2. Download or build the Linux 6.6.40 kernel.
+2. Download or build the Linux 6.6.40 kernel and verify required kernel options.
 3. Assemble the root filesystem and copy RezzOS configurations.
 4. Download and unpack Alpine packages into the rootfs.
 5. Install GUI dependencies with `apk.static`.
-6. Compile RezzOS tools (`rezzconfig`, `rezzinstall`, `rterm`, `rtop`, `setconsolefont`, `swap-offset`).
+6. Compile RezzOS tools (`rezzconfig`, `rezzinstall`, `rterm`, `rtop`, `setconsolefont`).
 7. Download external utilities and configure `apk`.
 8. Pack `rootfs.cpio.gz`.
 9. Build `rezzos.iso` with GRUB if `grub-mkrescue` and `xorriso` are available.
@@ -328,10 +325,10 @@ Build outputs in the repository root:
 | `disk.qcow2` | 5 GB test disk for QEMU |
 | `dl_cache/` | Cached downloads (sources, APKs, tools) |
 
-To force a kernel rebuild:
+To force a kernel rebuild non-interactively:
 
 ```bash
-FORCE_REBUILD_KERNEL=1 printf 'n\n' | ./build.sh
+KERNEL_ANSWER=n FORCE_REBUILD_KERNEL=1 ./build.sh
 ```
 
 ### Makefile targets
@@ -360,7 +357,7 @@ It runs on:
 - pull requests to `main`;
 - manual `workflow_dispatch`.
 
-The `rebuild_kernel` input rebuilds Linux 6.6.40 from source and is enabled by default so builds include the current `kernel.config`; uncheck it to use the prebuilt kernel. Successful builds upload:
+Push, pull request, and tag builds always rebuild the kernel from the current `kernel.config`. A manual `workflow_dispatch` run rebuilds the kernel by default; uncheck `rebuild_kernel` to use the prebuilt `bzImage` instead. Successful builds upload:
 
 - `rezzos.iso`
 - `rezzos.iso.sha256`
@@ -374,7 +371,7 @@ See the full guide in [`docs/HOW_INSTALL.md`](docs/HOW_INSTALL.md).
 Short version:
 
 1. Boot from the ISO in UEFI/BIOS or a virtual machine.
-2. Open the desktop menu and choose **Install On Disk**, or run `rezzinstall` from a terminal.
+2. Right-click the desktop and choose **Install RezzOS**, or run `sudo rezzinstall` in a terminal.
 3. Select the target disk or partition carefully.
 4. Complete the installer prompts and confirm.
 5. Reboot and remove the installation media.
@@ -432,7 +429,7 @@ Thanks to everyone who contributes to RezzOS:
 - [@tanukis0408](https://github.com/tanukis0408) — package updates, fixes, and other contributions
 - [@wqreloxz](https://github.com/wqreloxz) — service scripts, package manager, init improvements
 - [@TOPDATOP](https://github.com/topdatop01) — wireless support, iwd, dhcpcd
-- [@thebiggestlarp](https://github.com/thebiggestlarp) — developer of rezzfetch
+- [@thebiggestlarp](https://github.com/thebiggestlarp) — developer of rfetch
 - [@superuserdo-sudo](https://github.com/superuserdo-sudo) — init security layer development
 
 ## Links and contacts

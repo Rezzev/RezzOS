@@ -1,4 +1,4 @@
 
- Type 'help' or 'config' to launch the Control Center.
- Before using pkg, enter 'pkg update'
- For start GUI - 'startx'.
+ Type 'help' for commands, or 'config' / 'rezzconfig' for the Control Center.
+ Run 'apk update' before installing packages with apk.
+ If the graphical session is not running, log in and run 'startx'.

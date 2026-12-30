@@ -16,6 +16,7 @@ usage() {
     echo "  rezzwifi disconnect          Disconnect from current network"
     echo "  rezzwifi known               List saved networks"
     echo "  rezzwifi forget <SSID>       Forget a saved network"
+    echo "  rezzwifi menu                Interactive text menu"
     exit 1
 }
 
@@ -24,12 +25,23 @@ die() {
     exit "${2:-1}"
 }
 
-[ "$(id -u)" -eq 0 ] || die "run as root"
+# The desktop session runs as the unprivileged user. Re-exec through sudo -n
+# (the user/wheel sudoers rule is passwordless) so the launcher and rezzconfig
+# work without starting the whole GUI as root.
+if [ "$(id -u)" -ne 0 ]; then
+    if command -v sudo >/dev/null 2>&1; then
+        SELF=/usr/bin/rezzwifi
+        [ -x "$SELF" ] || SELF=$0
+        exec sudo -n "$SELF" "$@"
+    fi
+    die "run as root"
+fi
 
 ensure_stack() {
     for svc in dbus iwd dhcpcd; do
-        if ! pidof "$svc" >/dev/null 2>&1 && [ ! -e "$SVDIR/$svc" ]; then
-            rsv enable "$svc" >/dev/null 2>&1
+        if [ ! -e "$SVDIR/$svc" ]; then
+            rsv enable "$svc" >/dev/null 2>&1 || \
+                ln -sfn "/etc/sv/$svc" "$SVDIR/$svc" 2>/dev/null || true
         fi
         sv start "$SVDIR/$svc" >/dev/null 2>&1 || true
     done
@@ -38,23 +50,57 @@ ensure_stack() {
 find_station() {
     DEV=""
     for d in /sys/class/net/*; do
-        case "$(basename "$d")" in
-            wlan*) DEV="$(basename "$d")"; break ;;
+        [ -e "$d" ] || continue
+        case "${d##*/}" in
+            lo) continue ;;
         esac
+        if [ -d "$d/wireless" ] || [ -e "$d/phy80211" ]; then
+            DEV=${d##*/}
+            return 0
+        fi
     done
-    [ -n "$DEV" ] || die "no Wi-Fi adapter found (driver/firmware missing?)"
+    # Fallback for drivers that expose only the wl* naming convention.
+    for d in /sys/class/net/wl*; do
+        [ -e "$d" ] || continue
+        DEV=${d##*/}
+        return 0
+    done
+    die "no Wi-Fi adapter found (driver/firmware missing?)"
 }
 
 require_iwd() {
     ensure_stack
     find_station
+    n=0
+    while ! pidof iwd >/dev/null 2>&1 && [ "$n" -lt 60 ]; do
+        sleep 0.25
+        n=$((n + 1))
+    done
     pidof iwd >/dev/null 2>&1 || die "iwd is not running; try: rsv enable dbus && rsv enable iwd"
 }
 
+# Mirror every iwd profile type (*.psk, *.open, *.8021x, ...) to the persistent
+# data disk. Files removed from /var/lib/iwd (forgotten networks) are removed
+# from the disk copy too.
 sync_profiles() {
     grep -q ' /mnt/disk ' /proc/mounts 2>/dev/null || return 0
     mkdir -p /mnt/disk/var/lib/iwd 2>/dev/null || return 0
-    cp -a /var/lib/iwd/*.psk /mnt/disk/var/lib/iwd/ 2>/dev/null || true
+
+    for f in /mnt/disk/var/lib/iwd/*; do
+        [ -f "$f" ] || continue
+        base=${f##*/}
+        [ -f "/var/lib/iwd/$base" ] || rm -f "$f" 2>/dev/null || true
+    done
+
+    for f in /var/lib/iwd/*; do
+        [ -f "$f" ] || continue
+        base=${f##*/}
+        if [ -f "/mnt/disk/var/lib/iwd/$base" ] && \
+           cmp -s "$f" "/mnt/disk/var/lib/iwd/$base" 2>/dev/null; then
+            continue
+        fi
+        cp -a "$f" "/mnt/disk/var/lib/iwd/$base" 2>/dev/null || true
+    done
 }
 
 cmd_status() {
@@ -86,32 +132,55 @@ cmd_connect() {
     if iwctl --dont-ask station "$DEV" connect "$SSID" >/dev/null 2>&1; then
         :
     else
-        [ -n "$PASS" ] || {
-            printf 'passphrase for "%s": ' "$SSID"
-            stty -echo
-            IFS= read -r PASS
-            stty echo
-            echo ""
-        }
-        if [ ${#PASS} -lt 8 ] || [ ${#PASS} -gt 63 ]; then
-            die "passphrase must be 8-63 characters"
+        if [ -z "$PASS" ]; then
+            if [ -t 0 ]; then
+                printf 'passphrase for "%s": ' "$SSID"
+                stty -echo 2>/dev/null || true
+                IFS= read -r PASS
+                stty echo 2>/dev/null || true
+                echo ""
+            else
+                IFS= read -r PASS
+            fi
+        fi
+        [ -n "$PASS" ] || die "passphrase required for \"$SSID\""
+        case "$PASS" in
+            *[!0-9a-fA-F]*|'') valid_len=0 ;;
+            *) [ ${#PASS} -eq 64 ] && valid_len=1 || valid_len=0 ;;
+        esac
+        if [ "$valid_len" -eq 0 ] && { [ ${#PASS} -lt 8 ] || [ ${#PASS} -gt 63 ]; }; then
+            die "passphrase must be 8-63 characters or a 64-character hex key"
         fi
         iwctl --passphrase "$PASS" station "$DEV" connect "$SSID" || \
             die "connection to \"$SSID\" failed"
     fi
 
     n=0
-    while [ $n -lt 6 ]; do
-        sleep 2
+    connected=0
+    got_ip=0
+    while [ "$n" -lt 15 ]; do
         if iwctl station "$DEV" show 2>/dev/null | grep -q connected; then
-            echo "Connected to \"$SSID\"."
-            sync_profiles
-            ip addr show "$DEV" | grep -q 'inet ' && return 0
+            connected=1
+            if ip addr show "$DEV" 2>/dev/null | grep -q 'inet '; then
+                got_ip=1
+                break
+            fi
         fi
+        sleep 1
         n=$((n + 1))
     done
-    echo "Associated, but no IP address yet; dhcpcd may still be running."
-    exit 0
+
+    if [ "$connected" -eq 0 ]; then
+        die "connection to \"$SSID\" failed"
+    fi
+
+    sync_profiles
+    if [ "$got_ip" -eq 1 ]; then
+        echo "Connected to \"$SSID\"."
+        return 0
+    fi
+    echo "Associated with \"$SSID\", but no IP address yet; dhcpcd may still be negotiating."
+    return 0
 }
 
 cmd_disconnect() {
@@ -129,13 +198,49 @@ cmd_forget() {
     [ -n "$1" ] || usage
     require_iwd
     iwctl known-networks "$1" forget || die "network \"$1\" not found in saved networks"
-    if grep -q ' /mnt/disk ' /proc/mounts 2>/dev/null; then
-        rm -f "/mnt/disk/var/lib/iwd/$1.psk" 2>/dev/null || true
-    fi
+    sync_profiles
     echo "Forgot network \"$1\"."
 }
 
-case "$1" in
+cmd_menu() {
+    while :; do
+        clear 2>/dev/null || true
+        cat <<'MENU'
+RezzOS Wi-Fi manager
+  1) Status
+  2) Scan networks
+  3) Connect
+  4) Saved networks
+  5) Forget network
+  6) Disconnect
+  0) Quit
+MENU
+        printf "Choice: "
+        IFS= read -r choice || return 0
+        case "$choice" in
+            1) cmd_status || true ;;
+            2) cmd_scan || true ;;
+            3)
+                printf "SSID: "
+                IFS= read -r ssid || return 0
+                [ -n "$ssid" ] && { cmd_connect "$ssid" || true; }
+                ;;
+            4) cmd_known || true ;;
+            5)
+                printf "SSID: "
+                IFS= read -r ssid || return 0
+                [ -n "$ssid" ] && { cmd_forget "$ssid" || true; }
+                ;;
+            6) cmd_disconnect || true ;;
+            0|q|Q) return 0 ;;
+            *) echo "Invalid choice." ;;
+        esac
+        printf "\nPress Enter to continue..."
+        IFS= read -r _ || return 0
+    done
+}
+
+case "${1:-}" in
     status)     shift; cmd_status "$@" ;;
     scan)       shift; cmd_scan "$@" ;;
     list)       shift; cmd_list "$@" ;;
@@ -143,5 +248,6 @@ case "$1" in
     disconnect) shift; cmd_disconnect "$@" ;;
     known)      shift; cmd_known "$@" ;;
     forget)     shift; cmd_forget "$@" ;;
+    menu)       shift; cmd_menu "$@" ;;
     *)          usage ;;
 esac

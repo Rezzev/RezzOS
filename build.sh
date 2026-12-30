@@ -34,6 +34,22 @@ log() {
     echo -e "\n\033[1;32m==> $1\033[0m"
 }
 
+# Olddefconfig silently drops symbols it does not understand. Check the options
+# that the image actually depends on after every kernel configuration pass, so
+# a renamed or removed option fails the build instead of producing an ISO that
+# boots without networking, storage or display support.
+require_kernel_options() {
+    local missing="" opt
+    for opt in "$@"; do
+        grep -q "^${opt}=y$" .config || missing="$missing ${opt#CONFIG_}"
+    done
+    if [ -n "$missing" ]; then
+        echo "Kernel configuration is missing required options:$missing" >&2
+        echo "Check kernel.config and the config fragment in build.sh." >&2
+        exit 1
+    fi
+}
+
 mkdir -p "$CACHE_DIR"
 
 if [ ! -f "$REPO_DIR/init" ] || [ ! -d "$REPO_DIR/etc" ] || [ ! -d "$REPO_DIR/usr" ] || [ ! -f "$REPO_DIR/kernel.config" ]; then
@@ -77,11 +93,25 @@ fi
 make install
 cd "$REPO_DIR"
 
-# Input Download Kernel
-printf "Download RezzOS kernel? (y/n): "
-read -r ans
-case "$ans" in
-    y|Y)
+# Kernel source selection. CI and other non-interactive builds set
+# KERNEL_ANSWER=y|n; without it a terminal gets the prompt and any other
+# stdin defaults to "n" instead of failing or hanging. A forced kernel rebuild
+# skips the download because the result is overwritten straight away.
+KERNEL_DOWNLOAD="${KERNEL_ANSWER:-}"
+if [ "${FORCE_REBUILD_KERNEL:-0}" = "1" ]; then
+    KERNEL_DOWNLOAD=n
+fi
+if [ -z "$KERNEL_DOWNLOAD" ]; then
+    if [ -t 0 ]; then
+        printf "Download RezzOS kernel? (y/n): "
+        read -r KERNEL_DOWNLOAD
+    else
+        echo "No terminal and KERNEL_ANSWER is unset; skipping kernel download."
+        KERNEL_DOWNLOAD=n
+    fi
+fi
+case "$KERNEL_DOWNLOAD" in
+    y|Y|yes|YES)
         echo "Downloading..."
         mkdir -p "$REPO_DIR"
         wget -P "$REPO_DIR/" "https://github.com/Rezzev/RezzOS/releases/download/1.75/bzImage" || {
@@ -89,21 +119,20 @@ case "$ans" in
             exit 1
         }
         ;;
-    n|N)
+    n|N|no|NO)
         echo "Skipped."
         ;;
     *)
-        echo "Invalid input. Please enter 'y' or 'n'."
+        echo "Invalid input. Please enter 'y' or 'n'." >&2
         exit 1
         ;;
 esac
-
-
 
 # Smart Kernel Caching: Skip kernel build if bzImage exists unless FORCE_REBUILD_KERNEL=1
 if [ -f "$REPO_DIR/bzImage" ] && [ "${FORCE_REBUILD_KERNEL:-0}" != "1" ]; then
     log "Using existing bzImage kernel. (Set FORCE_REBUILD_KERNEL=1 to rebuild)"
 else
+    rm -f "$REPO_DIR/bzImage"
     if [ ! -d "$KERNEL_DIR" ]; then
         step "Downloading kernel ${KERNEL_VERSION}"
         if [ ! -f "$CACHE_DIR/linux-${KERNEL_VERSION}.tar.xz" ]; then
@@ -165,6 +194,15 @@ CONFIG_FONT_TER16x32=y
 CONFIG_FONT_6x8=y
 KCONF
     make olddefconfig
+    require_kernel_options \
+        CONFIG_VIRTIO_PCI CONFIG_VIRTIO_BLK CONFIG_VIRTIO_NET CONFIG_DEVTMPFS \
+        CONFIG_DEVTMPFS_MOUNT CONFIG_EXT4_FS CONFIG_UNIX98_PTYS \
+        CONFIG_FB CONFIG_FRAMEBUFFER_CONSOLE CONFIG_DRM CONFIG_DRM_BOCHS \
+        CONFIG_DRM_VIRTIO_GPU CONFIG_HIBERNATION CONFIG_PM_SLEEP \
+        CONFIG_CFG80211 CONFIG_MAC80211 CONFIG_RFKILL \
+        CONFIG_IWLWIFI CONFIG_IWLMVM CONFIG_RTW88 CONFIG_ATH9K \
+        CONFIG_ATH10K_PCI CONFIG_ATH11K_PCI CONFIG_ATH12K \
+        CONFIG_MT7921E CONFIG_BRCMFMAC
     make -j"$JOBS"
     cp arch/x86/boot/bzImage "$REPO_DIR/bzImage"
     cd "$REPO_DIR"
@@ -310,7 +348,10 @@ step "Installing GUI apps and dependencies using apk.static"
 if [ ! -s "$CACHE_DIR/apk-tools-static.apk" ]; then
     wget -q "https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/apk-tools-static-2.14.15-r0.apk" -O "$CACHE_DIR/apk-tools-static.apk" || true
 fi
-tar -xzf "$CACHE_DIR/apk-tools-static.apk" sbin/apk.static 2>/dev/null || true
+APK_STATIC="$CACHE_DIR/sbin/apk.static"
+if [ ! -s "$APK_STATIC" ]; then
+    tar -xzf "$CACHE_DIR/apk-tools-static.apk" -C "$CACHE_DIR" sbin/apk.static 2>/dev/null || true
+fi
 
 # Make sure directories are writable before apk.static installs into them
 [ -d "$ROOTFS_DIR/etc" ] && chmod -R u+w "$ROOTFS_DIR/etc" 2>/dev/null || true
@@ -319,18 +360,18 @@ tar -xzf "$CACHE_DIR/apk-tools-static.apk" sbin/apk.static 2>/dev/null || true
 [ -d "$ROOTFS_DIR/bin" ] && chmod -R u+w "$ROOTFS_DIR/bin" 2>/dev/null || true
 [ -d "$ROOTFS_DIR/sbin" ] && chmod -R u+w "$ROOTFS_DIR/sbin" 2>/dev/null || true
 
-if [ -f sbin/apk.static ]; then
+if [ -f "$APK_STATIC" ]; then
     mkdir -p "$ROOTFS_DIR/etc/apk" "$ROOTFS_DIR/lib/apk/db" "$ROOTFS_DIR/var/cache/apk"
     touch "$ROOTFS_DIR/etc/apk/world"
 
     # 1. Инициализируем базу данных (без установки пакетов)
-    fakeroot ./sbin/apk.static --root "$ROOTFS_DIR" --initdb -X http://dl-cdn.alpinelinux.org/alpine/v3.20/main -X http://dl-cdn.alpinelinux.org/alpine/v3.20/community --allow-untrusted add
+    fakeroot "$APK_STATIC" --root "$ROOTFS_DIR" --initdb -X http://dl-cdn.alpinelinux.org/alpine/v3.20/main -X http://dl-cdn.alpinelinux.org/alpine/v3.20/community --allow-untrusted add
 
     # 2. Обновляем индексы пакетов (теперь БЕЗ флага --initdb)
-    fakeroot ./sbin/apk.static --root "$ROOTFS_DIR" -X http://dl-cdn.alpinelinux.org/alpine/v3.20/main -X http://dl-cdn.alpinelinux.org/alpine/v3.20/community --allow-untrusted update
+    fakeroot "$APK_STATIC" --root "$ROOTFS_DIR" -X http://dl-cdn.alpinelinux.org/alpine/v3.20/main -X http://dl-cdn.alpinelinux.org/alpine/v3.20/community --allow-untrusted update
 
     # 3. Устанавливаем нужные пакеты (флаг --initdb здесь уже не нужен, база создана)
-    fakeroot ./sbin/apk.static --root "$ROOTFS_DIR" -X http://dl-cdn.alpinelinux.org/alpine/v3.20/main -X http://dl-cdn.alpinelinux.org/alpine/v3.20/community --allow-untrusted --no-scripts add scrot vim dmenu zenity menu-cache gvfs mesa-dri-gallium gtk+3.0 gcc
+    fakeroot "$APK_STATIC" --root "$ROOTFS_DIR" -X http://dl-cdn.alpinelinux.org/alpine/v3.20/main -X http://dl-cdn.alpinelinux.org/alpine/v3.20/community --allow-untrusted --no-scripts add scrot vim dmenu zenity menu-cache gvfs mesa-dri-gallium gtk+3.0 gcc
 fi
 
 # Restore custom busybox and remove conflicting Alpine busybox symlinks for runit

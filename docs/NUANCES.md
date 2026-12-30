@@ -2,21 +2,30 @@
 
 RezzOS is currently under active development and is not yet a fully finished product. As such, users should be prepared for possible bugs, instability, or incomplete functionality.
 
-If you encounter any issues, we encourage you to report them via GitHub Issues or through the project’s Telegram channel so that they can be reviewed and addressed.
+If you encounter any issues, we encourage you to report them via GitHub Issues or through the project's Telegram channel so that they can be reviewed and addressed.
 
 ---
 
-## Network Configuration After First Boot
+## Network configuration
 
-After starting RezzOS on real hardware, you may notice that internet access is not available by default. This is expected in the current development stage.
+Network support is available on first boot:
 
-To restore connectivity, you will need to configure the necessary network parameters manually through the operating system configuration utility, `rezzconfig`. This process typically takes only a few minutes.
+- Wired interfaces are configured automatically by `init` using `udhcpc`, or by a saved static configuration from `rezzconfig`.
+- Wi-Fi support (`iwd` and `dhcpcd`) is enabled by default. Use `rezzwifi` (`rezzwifi menu`, `rezzwifi scan`, `rezzwifi connect <SSID>`) or the **Network** tab in `rezzconfig` to scan and connect.
+- The `dhcpcd` service only manages Wi-Fi interfaces (`wl*`), so it does not conflict with `udhcpc` on wired interfaces.
+- Saved Wi-Fi profiles are copied to `/mnt/disk/var/lib/iwd` when a persistent data disk is mounted, and restored at the next live boot.
 
-Please open the configuration tool and enter the required values according to your network environment. After the parameters are set correctly, the system should be able to access the network normally.
+A newly installed system with a wired connection should have network access after the first boot without extra configuration. Wi-Fi networks still need to be selected and authenticated once; after that, `iwd` can reconnect automatically.
 
 ---
 
-## Recommended User Awareness
+## Live sessions and package installation
+
+The live system root filesystem runs from RAM. Packages installed with `apk` in a live session are not restored after reboot; add packages to `build.sh` if they should be included in the image, or use an installed system for normal package management.
+
+---
+
+## Recommended user awareness
 
 Because RezzOS is still in development, it is strongly recommended that users:
 

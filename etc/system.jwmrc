@@ -1,4 +1,4 @@
-?xml version="1.0"?>
+<?xml version="1.0"?>
 <JWM>
 
     <!-- Options for program groups. -->
@@ -63,6 +63,15 @@
         <Foreground>#000000</Foreground>
         <Background>#999999</Background>
     </PopupStyle>
+
+    <!-- Right-click desktop application menu -->
+    <RootMenu onroot="3" height="28">
+        <Program label="Wi-Fi">rterm -e /usr/bin/rezzwifi menu</Program>
+        <Program label="Control Center">rezzconfig</Program>
+        <Program label="Install RezzOS">rterm -e sudo -n /usr/bin/rezzinstall</Program>
+        <Separator/>
+        <Program label="Terminal">rterm</Program>
+    </RootMenu>
 
     <!-- Virtual Desktops -->
     <Desktops width="4" height="1">

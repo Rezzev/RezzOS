@@ -109,11 +109,19 @@ looks_like_rezz_disk() {
     # Freshly formatted: mkfs.ext4 leaves nothing behind but lost+found.
     test -z "$(ls -A /mnt/disk 2>/dev/null | grep -vx 'lost+found')" && return 0
 
-    # Or already carrying the state restored further down.
-    test -d /mnt/disk/packages && return 0
+    # Or already carrying state that the live system restores further down.
+    # Check every category init can persist so a disk holding only Wi-Fi
+    # profiles or only a static network/hostname setting is not ignored.
+    test -f /mnt/disk/etc/passwd && return 0
+    test -f /mnt/disk/etc/network.conf && return 0
+    test -f /mnt/disk/etc/hostname && return 0
+    test -f /mnt/disk/etc/keymap.conf && return 0
+    test -f /mnt/disk/etc/localtime && return 0
+    test -f /mnt/disk/etc/font.conf && return 0
+    test -d /mnt/disk/var/lib/iwd && return 0
+    test -d /mnt/disk/home && return 0
     test -d /mnt/disk/services && return 0
     test -f /mnt/disk/swapfile && return 0
-    test -f /mnt/disk/etc/font.conf && return 0
     return 1
 }
 
@@ -291,6 +299,36 @@ if [ -f /mnt/disk/etc/group ]; then
     cp -f /mnt/disk/etc/group /etc/group 2>/dev/null || true
 fi
 
+# A data disk created by an older image may not list the system accounts that
+# the current image needs. Restoring passwd/group/shadow above replaces the
+# fresh copies, so merge these entries back before any service starts.
+if ! grep -q '^messagebus:' /etc/passwd 2>/dev/null; then
+    echo "messagebus:x:101:101:messagebus:/nonexistent:/bin/false" >> /etc/passwd
+fi
+if ! grep -q '^messagebus:' /etc/group 2>/dev/null; then
+    echo "messagebus:x:101:" >> /etc/group
+fi
+if ! grep -q '^netdev:' /etc/group 2>/dev/null; then
+    echo "netdev:x:102:" >> /etc/group
+fi
+# Keep the desktop account (uid 1000) in netdev for Wi-Fi/D-Bus policy even
+# when restoring an older data disk that predates the netdev group.
+GUI_USER=$(awk -F: '$3 == 1000 { print $1; exit }' /etc/passwd 2>/dev/null)
+if [ -n "$GUI_USER" ] && \
+   ! awk -F: -v u="$GUI_USER" '$1 == "netdev" { n=split($4,a,","); for (i=1;i<=n;i++) if (a[i]==u) f=1 } END { exit !f }' /etc/group 2>/dev/null; then
+    awk -F: -v OFS=: -v u="$GUI_USER" '
+        $1 == "netdev" {
+            n = split($4, a, ",")
+            for (i = 1; i <= n; i++) if (a[i] == u) has = 1
+            if (!has) $4 = ($4 == "" ? u : $4 "," u)
+        }
+        { print }
+    ' /etc/group > /etc/group.new && mv -f /etc/group.new /etc/group || true
+fi
+if [ -f /etc/shadow ] && ! grep -q '^messagebus:' /etc/shadow 2>/dev/null; then
+    echo "messagebus:*:$(($(date +%s) / 86400)):0:99999:7:::" >> /etc/shadow
+fi
+
 # Restore persistent user home directories
 if [ -d /mnt/disk/home ]; then
     mkdir -p /home
@@ -306,20 +344,9 @@ if [ -d /mnt/disk/var/lib/iwd ]; then
         || cp -a /mnt/disk/var/lib/iwd/. /var/lib/iwd/ 2>/dev/null || true
 fi
 
-# Restore packages from disk.
-#
-# This used to unpack *.apk archives from /mnt/disk/packages by hand, copying
-# only usr/, bin/, lib/ with no ownership tracking and no protection against
-# clobbering base-system files. RezzOS's own package manager (pkg) now owns
-# that job: it verifies sha256 against index.txt, refuses to overwrite files
-# in PROTECTED_FILES (ld-musl, busybox, runit...), and handles arbitrary
-# paths (etc/, usr/share/, usr/libexec/...), which apps like dillo and
-# badwolf need. pkg itself ships as part of the base image, so it's already
-# present at this point in boot, before anything from /mnt/disk/packages is
-# placed back onto the fresh RAM root.
-if [ -x /usr/bin/pkg ]; then
-    /usr/bin/pkg restore
-fi
+# Packages installed in a live session live in the RAM root filesystem and are
+# not restored here. RezzOS uses Alpine apk directly; persistent installations
+# use the on-disk system written by rezzinstall, or add packages to build.sh.
 
 fi # MODE=live
 
@@ -339,6 +366,11 @@ if [ -d /mnt/disk/services ]; then
         fi
     done
 fi
+
+# iwd stores network profiles here. Create it before the iwd service starts so
+# the first connection can be saved even on a system without a data disk.
+mkdir -p /var/lib/iwd
+chmod 700 /var/lib/iwd 2>/dev/null || true
 
 if [ ! -f /usr/share/glib-2.0/schemas/gschemas.compiled ]; then
     echo "Configuring GTK/Desktop caches..."

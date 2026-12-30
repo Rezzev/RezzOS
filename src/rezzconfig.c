@@ -11,6 +11,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static GtkWidget *log_view;
 static GtkWidget *status_bar_label;
@@ -130,9 +131,12 @@ read_next_line(RunCtx *ctx)
                                         on_line_read, ctx);
 }
 
-/* Core: start argv, merge stdout+stderr, stream into the log. */
+/* Core: start argv, merge stdout+stderr, stream into the log.
+ * When input is non-NULL it is written to the child's stdin and the pipe is
+ * closed. This is how passphrases reach rezzwifi without appearing in argv. */
 static void
-run_async(const char * const *argv, const char *shown, void (*done)(void))
+run_async_input(const char * const *argv, const char *shown,
+                void (*done)(void), const char *input)
 {
     if (cmd_busy) {
         log_append("Another command is still running.");
@@ -142,13 +146,28 @@ run_async(const char * const *argv, const char *shown, void (*done)(void))
     log_appendf("$ %s", shown);
 
     GError *error = NULL;
-    GSubprocess *proc = g_subprocess_newv(
-        argv, G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE,
-        &error);
+    GSubprocessFlags flags = G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                             G_SUBPROCESS_FLAGS_STDERR_MERGE;
+    if (input) flags |= G_SUBPROCESS_FLAGS_STDIN_PIPE;
+
+    GSubprocess *proc = g_subprocess_newv(argv, flags, &error);
     if (!proc) {
         log_appendf("(failed to start: %s)", error->message);
         g_error_free(error);
         return;
+    }
+
+    if (input) {
+        GOutputStream *sin = g_subprocess_get_stdin_pipe(proc);
+        gsize written = 0;
+        GError *werr = NULL;
+        if (!g_output_stream_write_all(sin, input, strlen(input), &written,
+                                       NULL, &werr) ||
+            !g_output_stream_close(sin, NULL, &werr)) {
+            log_appendf("(failed to send input: %s)",
+                        werr ? werr->message : "unknown error");
+        }
+        if (werr) g_error_free(werr);
     }
 
     RunCtx *ctx = g_new0(RunCtx, 1);
@@ -159,6 +178,12 @@ run_async(const char * const *argv, const char *shown, void (*done)(void))
     cmd_busy = TRUE;
     gtk_widget_set_sensitive(notebook, FALSE);
     read_next_line(ctx);
+}
+
+static void
+run_async(const char * const *argv, const char *shown, void (*done)(void))
+{
+    run_async_input(argv, shown, done, NULL);
 }
 
 static void
@@ -174,6 +199,69 @@ run_argv(const char * const *argv, void (*done)(void))
     gchar *shown = g_strjoinv(" ", (gchar **)argv);
     run_async(argv, shown, done);
     g_free(shown);
+}
+
+static void
+run_argv_input(const char * const *argv, const char *input, void (*done)(void))
+{
+    gchar *shown = g_strjoinv(" ", (gchar **)argv);
+    run_async_input(argv, shown, done, input);
+    g_free(shown);
+}
+
+static gboolean
+running_as_root(void)
+{
+    return geteuid() == 0;
+}
+
+/* The desktop session runs rezzconfig as the unprivileged user. Wrap only the
+ * actions that need root in sudo -n (passwordless for user/wheel); queries and
+ * X11 keyboard changes keep running in the user session. */
+static void
+run_priv_cmd(const char *script, void (*done)(void))
+{
+    if (running_as_root()) {
+        run_cmd(script, done);
+        return;
+    }
+    const char *argv[] = { "sudo", "-n", "sh", "-c", script, NULL };
+    run_async(argv, script, done);
+}
+
+static void
+run_priv_argv(const char * const *argv, void (*done)(void))
+{
+    if (running_as_root()) {
+        run_argv(argv, done);
+        return;
+    }
+    guint n = 0;
+    while (argv[n]) n++;
+    const char **wrapped = g_new0(const char *, n + 4);
+    wrapped[0] = "sudo";
+    wrapped[1] = "-n";
+    for (guint i = 0; i <= n; i++) wrapped[i + 2] = argv[i];
+    run_argv(wrapped, done);
+    g_free(wrapped);
+}
+
+static void
+run_priv_argv_input(const char * const *argv, const char *input,
+                    void (*done)(void))
+{
+    if (running_as_root()) {
+        run_argv_input(argv, input, done);
+        return;
+    }
+    guint n = 0;
+    while (argv[n]) n++;
+    const char **wrapped = g_new0(const char *, n + 4);
+    wrapped[0] = "sudo";
+    wrapped[1] = "-n";
+    for (guint i = 0; i <= n; i++) wrapped[i + 2] = argv[i];
+    run_argv_input(wrapped, input, done);
+    g_free(wrapped);
 }
 
 /* Silent synchronous capture for short status queries. */
@@ -275,7 +363,9 @@ static gboolean
 set_password(const char *user, const char *password)
 {
     GError *error = NULL;
-    const char *argv[] = { "chpasswd", NULL };
+    const char *argv_root[] = { "chpasswd", NULL };
+    const char *argv_sudo[] = { "sudo", "-n", "chpasswd", NULL };
+    const char * const *argv = running_as_root() ? argv_root : argv_sudo;
 
     GSubprocess *proc = g_subprocess_newv(
         argv,
@@ -394,6 +484,7 @@ tab_box(void)
 /* ================= Network tab ================= */
 
 static GtkWidget *net_iface, *net_ip, *net_mask, *net_gw, *net_dns;
+static GtkWidget *net_wifi_ssid, *net_wifi_pass;
 
 static void
 set_entry_if(GtkWidget *entry, const char *value, gboolean only_empty)
@@ -558,7 +649,7 @@ on_net_dhcp(GtkButton *b, gpointer d)
         "fi",
         iface);
 
-    run_cmd(script, after_network_change);
+    run_priv_cmd(script, after_network_change);
     g_free(script);
     g_free(iface);
 }
@@ -607,7 +698,7 @@ on_net_static_apply(GtkButton *b, gpointer d)
             "fi",
             iface, ip, mask, route_part, dns, iface, ip, mask, gw, dns);
 
-        run_cmd(script, after_network_change);
+        run_priv_cmd(script, after_network_change);
         g_free(route_part);
         g_free(script);
     }
@@ -645,7 +736,7 @@ on_net_dns_only(GtkButton *b, gpointer d)
         "fi",
         dns, dns, dns, dns);
 
-    run_cmd(script, after_network_change);
+    run_priv_cmd(script, after_network_change);
     g_free(script);
     g_free(dns);
 }
@@ -656,7 +747,116 @@ on_net_ping(GtkButton *b, gpointer d)
     (void)b; (void)d;
     log_clear();
     const char *argv[] = { "ping", "-c", "4", "8.8.8.8", NULL };
-    run_argv(argv, NULL);
+    run_priv_argv(argv, NULL);
+}
+
+/* ---------- Wi-Fi controls (delegated to rezzwifi) ---------- */
+
+static gboolean
+valid_ssid(const char *s)
+{
+    if (!s || !*s || strlen(s) > 32) return FALSE;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if (*p < 0x20 || *p == 0x7f) return FALSE;
+    return TRUE;
+}
+
+static void
+on_wifi_status(GtkButton *b, gpointer d)
+{
+    (void)b; (void)d;
+    log_clear();
+    const char *argv[] = { "rezzwifi", "status", NULL };
+    run_priv_argv(argv, NULL);
+}
+
+static void
+on_wifi_scan(GtkButton *b, gpointer d)
+{
+    (void)b; (void)d;
+    log_clear();
+    const char *argv[] = { "rezzwifi", "scan", NULL };
+    run_priv_argv(argv, NULL);
+}
+
+static void
+on_wifi_known(GtkButton *b, gpointer d)
+{
+    (void)b; (void)d;
+    log_clear();
+    const char *argv[] = { "rezzwifi", "known", NULL };
+    run_priv_argv(argv, NULL);
+}
+
+static void
+on_wifi_disconnect(GtkButton *b, gpointer d)
+{
+    (void)b; (void)d;
+    log_clear();
+    const char *argv[] = { "rezzwifi", "disconnect", NULL };
+    run_priv_argv(argv, NULL);
+}
+
+static void
+on_wifi_connect(GtkButton *b, gpointer d)
+{
+    (void)b; (void)d;
+    const char *ssid = gtk_entry_get_text(GTK_ENTRY(net_wifi_ssid));
+    const char *pass = gtk_entry_get_text(GTK_ENTRY(net_wifi_pass));
+    log_clear();
+
+    if (!*ssid) { log_append("Enter a Wi-Fi network name (SSID) first."); return; }
+    if (!valid_ssid(ssid)) {
+        log_append("SSID must be 1-32 bytes and contain no control characters.");
+        return;
+    }
+    gsize plen = strlen(pass);
+    if (plen > 0 && (plen < 8 || plen > 63)) {
+        log_append("Wi-Fi passphrase must be 8-63 characters (leave empty for open/saved).");
+        return;
+    }
+
+    gchar *input = g_strdup_printf("%s\n", pass);
+    const char *argv[] = { "rezzwifi", "connect", ssid, NULL };
+    run_priv_argv_input(argv, input, after_network_change);
+    memset(input, 0, strlen(input));
+    g_free(input);
+    gtk_entry_set_text(GTK_ENTRY(net_wifi_pass), "");
+}
+
+static void
+on_wifi_forget(GtkButton *b, gpointer d)
+{
+    (void)b; (void)d;
+    const char *ssid = gtk_entry_get_text(GTK_ENTRY(net_wifi_ssid));
+    log_clear();
+    if (!*ssid) { log_append("Enter the SSID to forget."); return; }
+    if (!valid_ssid(ssid)) {
+        log_append("SSID must be 1-32 bytes and contain no control characters.");
+        return;
+    }
+    const char *argv[] = { "rezzwifi", "forget", ssid, NULL };
+    run_priv_argv(argv, after_network_change);
+}
+
+static void
+on_wifi_manager(GtkButton *b, gpointer d)
+{
+    (void)b; (void)d;
+    log_clear();
+    if (!g_file_test("/usr/bin/rezzwifi", G_FILE_TEST_IS_EXECUTABLE)) {
+        log_append("rezzwifi not found in /usr/bin.");
+        return;
+    }
+    if (!g_file_test("/usr/bin/rterm", G_FILE_TEST_IS_EXECUTABLE)) {
+        log_append("rterm not found; run 'rezzwifi menu' in a terminal.");
+        return;
+    }
+    GError *error = NULL;
+    if (!g_spawn_command_line_async("rterm -e /usr/bin/rezzwifi menu", &error)) {
+        log_appendf("Failed to launch rezzwifi: %s", error->message);
+        g_error_free(error);
+    }
 }
 
 static GtkWidget *
@@ -712,6 +912,43 @@ build_network_tab(void)
     gtk_box_pack_start(GTK_BOX(actions), dns_only, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), actions, FALSE, FALSE, 4);
 
+    gtk_box_pack_start(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 4);
+
+    GtkWidget *wifi_label = gtk_label_new("Wi-Fi (iwd/dhcpcd):");
+    gtk_label_set_xalign(GTK_LABEL(wifi_label), 0.0);
+    gtk_box_pack_start(GTK_BOX(box), wifi_label, FALSE, FALSE, 0);
+
+    GtkWidget *wifi_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *w_status = gtk_button_new_with_label("Wi-Fi Status");
+    GtkWidget *w_scan = gtk_button_new_with_label("Scan");
+    GtkWidget *w_known = gtk_button_new_with_label("Saved Networks");
+    GtkWidget *w_disc = gtk_button_new_with_label("Disconnect");
+    g_signal_connect(w_status, "clicked", G_CALLBACK(on_wifi_status), NULL);
+    g_signal_connect(w_scan, "clicked", G_CALLBACK(on_wifi_scan), NULL);
+    g_signal_connect(w_known, "clicked", G_CALLBACK(on_wifi_known), NULL);
+    g_signal_connect(w_disc, "clicked", G_CALLBACK(on_wifi_disconnect), NULL);
+    gtk_box_pack_start(GTK_BOX(wifi_btns), w_status, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(wifi_btns), w_scan, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(wifi_btns), w_known, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(wifi_btns), w_disc, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), wifi_btns, FALSE, FALSE, 0);
+
+    net_wifi_ssid = labeled_entry(box, "Wi-Fi SSID", "network name (1-32 bytes)");
+    net_wifi_pass = labeled_entry(box, "Wi-Fi Passphrase", "8-63 characters; leave empty for open/saved networks");
+    gtk_entry_set_visibility(GTK_ENTRY(net_wifi_pass), FALSE);
+
+    GtkWidget *wifi_actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *w_connect = gtk_button_new_with_label("Connect");
+    GtkWidget *w_forget = gtk_button_new_with_label("Forget");
+    GtkWidget *w_manager = gtk_button_new_with_label("Open Wi-Fi Menu");
+    g_signal_connect(w_connect, "clicked", G_CALLBACK(on_wifi_connect), NULL);
+    g_signal_connect(w_forget, "clicked", G_CALLBACK(on_wifi_forget), NULL);
+    g_signal_connect(w_manager, "clicked", G_CALLBACK(on_wifi_manager), NULL);
+    gtk_box_pack_start(GTK_BOX(wifi_actions), w_connect, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(wifi_actions), w_forget, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(wifi_actions), w_manager, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), wifi_actions, FALSE, FALSE, 4);
+
     fill_network_form(FALSE);
     return box;
 }
@@ -761,7 +998,7 @@ on_hostname_apply(GtkButton *b, gpointer d)
         "echo 'Hostname changed to %s successfully!'",
         hn, hn, hn, hn, hn, hn);
 
-    run_cmd(script, after_hostname);
+    run_priv_cmd(script, after_hostname);
     g_free(script);
 }
 
@@ -808,7 +1045,7 @@ on_font_apply(GtkButton *b, gpointer d)
     }
 
     const char *argv[] = { "font", "set", name, NULL };
-    run_argv(argv, after_status);
+    run_priv_argv(argv, after_status);
 }
 
 static GtkWidget *
@@ -898,7 +1135,7 @@ on_swap_create(GtkButton *b, gpointer data)
     const char *size = (const char *)data;
     log_clear();
     const char *argv[] = { "swap", "create", size, NULL };
-    run_argv(argv, after_status);
+    run_priv_argv(argv, after_status);
 }
 
 static void
@@ -906,8 +1143,8 @@ on_swap_off(GtkButton *b, gpointer d)
 {
     (void)b; (void)d;
     log_clear();
-    run_cmd("swap off 2>/dev/null || swapoff -a 2>/dev/null; echo 'Swap disabled.'",
-            after_status);
+    run_priv_cmd("swap off 2>/dev/null || swapoff -a 2>/dev/null; echo 'Swap disabled.'",
+                 after_status);
 }
 
 static GtkWidget *
@@ -960,7 +1197,7 @@ on_svc_action(GtkButton *b, gpointer data)
     }
 
     const char *argv[] = { "rsv", action, name, NULL };
-    run_argv(argv, NULL);
+    run_priv_argv(argv, NULL);
 }
 
 static GtkWidget *
@@ -1046,7 +1283,7 @@ on_add_user(GtkButton *b, gpointer d)
     }
 
     const char *argv[] = { "adduser", "-D", name, NULL };
-    run_argv(argv, NULL);
+    run_priv_argv(argv, NULL);
 }
 
 static GtkWidget *
@@ -1101,8 +1338,8 @@ on_pkg_update(GtkButton *b, gpointer d)
 {
     (void)b; (void)d;
     log_clear();
-    const char *argv[] = { "pkg", "update", NULL };
-    run_argv(argv, NULL);
+    const char *argv[] = { "apk", "update", NULL };
+    run_priv_argv(argv, NULL);
 }
 
 static void
@@ -1117,8 +1354,8 @@ on_pkg_search(GtkButton *b, gpointer d)
         return;
     }
 
-    const char *argv[] = { "pkg", "search", q, NULL };
-    run_argv(argv, NULL);
+    const char *argv[] = { "apk", "search", q, NULL };
+    run_priv_argv(argv, NULL);
 }
 
 static void
@@ -1133,8 +1370,8 @@ on_pkg_install(GtkButton *b, gpointer d)
         return;
     }
 
-    const char *argv[] = { "pkg", "install", p, NULL };
-    run_argv(argv, NULL);
+    const char *argv[] = { "apk", "add", p, NULL };
+    run_priv_argv(argv, NULL);
 }
 
 static void
@@ -1142,8 +1379,8 @@ on_pkg_list(GtkButton *b, gpointer d)
 {
     (void)b; (void)d;
     log_clear();
-    const char *argv[] = { "pkg", "list", NULL };
-    run_argv(argv, NULL);
+    const char *argv[] = { "apk", "info", NULL };
+    run_priv_argv(argv, NULL);
 }
 
 static GtkWidget *
@@ -1183,8 +1420,12 @@ on_launch_installer(GtkButton *b, gpointer d)
         log_append("rezzinstall not found in /usr/bin!");
         return;
     }
+    if (!g_file_test("/usr/bin/rterm", G_FILE_TEST_IS_EXECUTABLE)) {
+        log_append("rterm not found; run 'sudo rezzinstall' in a text console.");
+        return;
+    }
     GError *error = NULL;
-    if (!g_spawn_command_line_async("/usr/bin/rezzinstall", &error)) {
+    if (!g_spawn_command_line_async("rterm -e sudo -n /usr/bin/rezzinstall", &error)) {
         log_appendf("Failed to launch rezzinstall: %s", error->message);
         g_error_free(error);
     }
@@ -1218,7 +1459,7 @@ confirm_and_run(GtkWindow *parent, const char *question, const char *prog)
     gtk_widget_destroy(dialog);
     if (response == GTK_RESPONSE_YES) {
         const char *argv[] = { prog, NULL };
-        run_argv(argv, NULL);
+        run_priv_argv(argv, NULL);
     }
 }
 
@@ -1274,7 +1515,7 @@ main(int argc, char *argv[])
 
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(window), "RezzOS Control Center");
-    gtk_window_set_default_size(GTK_WINDOW(window), 780, 640);
+    gtk_window_set_default_size(GTK_WINDOW(window), 820, 740);
     g_signal_connect(window, "destroy", G_CALLBACK(on_destroy), NULL);
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);

@@ -33,7 +33,10 @@ jobs:
 
       - name: Build ISO in Alpine 3.20 container
         env:
-          REBUILD_KERNEL: ${{ github.event.inputs.rebuild_kernel == 'true' }}
+          # Push/pull-request/tag builds must use the current kernel.config, so
+          # they always rebuild the kernel. Only a manual workflow_dispatch run
+          # may opt into the prebuilt bzImage by unchecking rebuild_kernel.
+          REBUILD_KERNEL: ${{ github.event_name != 'workflow_dispatch' || inputs.rebuild_kernel }}
         run: |
           if [ "$REBUILD_KERNEL" = "true" ]; then
             KERNEL_ANSWER=n

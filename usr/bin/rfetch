@@ -2,7 +2,7 @@
 # rfetch: минималистичный системный fetch
 shopt -s extglob nullglob
 
-LOGO_PATH=/usr/share/rezzfetch/logo
+LOGO_PATH=/usr/share/rfetch/logo
 
 . /etc/os-release 2>/dev/null
 

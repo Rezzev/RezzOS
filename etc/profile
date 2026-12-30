@@ -34,7 +34,7 @@ alias la='ls -A'
 alias l='ls -CF'
 alias c='clear'
 alias status='rsv list'
-alias fetch='rezzfetch'
+alias fetch='rfetch'
 alias config='rezzconfig'
 alias rezzcontrol='rezzconfig'
 

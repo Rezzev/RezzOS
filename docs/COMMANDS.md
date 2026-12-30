@@ -1,50 +1,92 @@
-## Power Management
+# RezzOS Commands
+
+This page lists the custom RezzOS utilities and the system tools available in the image.
+
+## System setup and administration
+
 | Command | Description |
-|---------|----------|
-| `poweroff` | Shut down system cleanly |
-| `reboot` | Reboot system cleanly |
-| `hibernate` | Suspend system state to disk/RAM |
-| `shutdown [opts] [time]` | Multi-purpose system shutdown utility (`-h`, `-r`, `-z`, `now`) |
+|---------|-------------|
+| `rezzinstall` / `installer` / `install-rezzos` | Interactive terminal installer. Installs RezzOS to a disk/SSD and does not require GTK. Run as root. |
+| `rezzconfig` / `config` / `rezzcontrol` | GTK3 control center: wired and Wi-Fi network settings, hostname, font, keyboard, swap, services, users, packages, installer launcher, and power controls. |
+| `rezzkeymap [current \| set <layout> [toggle] \| ru \| us]` | Keyboard layout manager. Applies layouts in X11 and persists them to `/etc/keymap.conf` and `/mnt/disk/etc/keymap.conf`. |
+| `rezzuser <list \| add \| remove \| passwd \| lock \| unlock \| groups \| group-add \| group-del>` | User account and group management utility. |
+| `font [list \| set <name> \| current]` | Console font switcher. Also available as `rezzfont` in the built image. |
+| `swap [create [size] \| on \| off \| status \| remove]` | Create and manage a swap file on `/mnt/disk`. |
+| `rezzrecovery <status \| enter \| leave \| shell \| services \| mounts \| logs \| reboot \| poweroff>` | Recovery mode helper in `/usr/sbin`. |
+| `rsv <list \| available \| status \| log \| up \| down \| restart \| enable \| disable \| create>` | Runit service manager. Enables/disables services in `/etc/runit/runsvdir/default` and persists markers on `/mnt/disk/services`. |
+| `systemctl <enable \| disable \| start \| stop \| restart \| status> <service>` | Small compatibility wrapper for basic service actions through runit. |
 
+## Network and Wi-Fi
 
-
-## Services (runit)
 | Command | Description |
-|---------|----------|
-| `rsv list` | List enabled services & their status |
-| `rsv available` | List all available services in `/etc/sv` |
-| `rsv status <name>` | Show status of a specific service |
-| `rsv log <name>` | View log file of a specific service |
-| `rsv up <name>` | Start a service |
-| `rsv down <name>` | Stop a service |
-| `rsv restart <name>` | Restart a service |
-| `rsv enable <name>` | Enable service (symlink to auto-start at boot) |
-| `rsv disable <name>` | Disable service (remove auto-start symlink) |
-| `rsv create <name> "<cmd>"` | Create a new custom service in `/etc/sv` |
+|---------|-------------|
+| `rezzwifi status` | Show the Wi-Fi adapter, link state, and IP address. |
+| `rezzwifi scan` | Start a scan and list available networks. |
+| `rezzwifi list` | Show the results of the last scan. |
+| `rezzwifi connect <SSID> [passphrase]` | Connect to a network. If no passphrase is given, it is read from the terminal with echo disabled. |
+| `rezzwifi disconnect` | Disconnect the current Wi-Fi link. |
+| `rezzwifi known` | List saved Wi-Fi networks. |
+| `rezzwifi forget <SSID>` | Forget a saved network and remove its profile from the data disk. |
+| `rezzwifi menu` | Interactive text menu. |
+| `rezzusb list \| status` | List removable disks/partitions and volumes mounted by `rezzusb`. |
+| `rezzusb mount \| umount \| eject <device>` | Mount, unmount, or eject a USB partition/disk. |
+| `rezzusb format <device> [vfat \| exfat \| ext4]` | Format a partition or disk. |
+| `rezzusb fsck <device>` | Check and repair a filesystem. |
 
-## System & Setup
-| Command | Description                                                                                   |
-|---------|-----------------------------------------------------------------------------------------------|
-| `rezzinstall` / `install-rezzos` | Graphical GTK3 installer to install RezzOS onto disk/SSD with initial setup                  |
-| `rezzconfig` / `config` | Graphical GTK3 control center & system configuration                                         |
-| `rezzkeymap [set\|ru\|us]` | Keyboard & language layout switcher (RU/EN, toggle hotkeys)                                   |
-| `rezzuser` | User management utility (add, remove, passwd, lock, groups)                                   |
-| `rezzfetch` | System info banner & specs                                                                    |
-| `rezzhw` | Hardware diagnostics utility                                                                  |
-| `rezzbrowser` | Minimal browser for system                                                                  |
-| `rezzedit` | Code editor                                                                  |
-| `rezzdoctor` | System diagnostic & health check                                                              |
-| `rezzwifi` | Wi-Fi manager: status, scan, connect, saved networks                                          |
-| `rezzusb` | USB/removable disk manager: list, mount, umount, eject, format, fsck                          |
-| `rezzaudio` | Audio control: status, list, set <0-100>, mute/unmute/toggle, test                            |                                                                           |
-| `rezztz` | Timezone viewer/setter: list zones in a region, set & persist a timezone                      |
-| `rezzrecovery` | RezzOS recovery utility. Allows you to check the system, enter the recovery shell, and reboot. |
-| `swap create [size]` | Create & activate swap file on persistent disk                                                |
-| `swap status` | Check swap memory status                                                                      |
+The `iwd` and `dhcpcd` services are enabled by default. `dhcpcd` only manages Wi-Fi interfaces (`wl*`); wired interfaces are configured by `init` with `udhcpc` or a persisted static configuration. `rezzwifi` can be run by the desktop user and uses passwordless `sudo` to manage the stack.
 
-## Font & Display
+## Diagnostics and information
+
 | Command | Description |
-|---------|----------|
-| `font list` | List all available built-in kernel console fonts |
-| `font set <name>` | Change OS font (e.g. `font set SUN12x22` or `font set TER16x32`) |
-| `font current` | Show currently active OS font |
+|---------|-------------|
+| `rezzdoctor` | Health check for persistent storage, services, network, memory, swap, accounts, and tools. |
+| `rezzhw [cpu \| memory \| pci \| usb \| disks \| network \| graphics \| firmware \| battery \| thermal \| mounts \| all]` | Hardware diagnostics utility. |
+| `rfetch` | System information banner with logo and basic specs. |
+| `rtop` | Lightweight process monitor. |
+| `help` | Built-in command overview. |
+
+## Audio and time
+
+| Command | Description |
+|---------|-------------|
+| `rezzaudio <status \| list \| set <0-100> \| mute \| unmute \| toggle \| test>` | ALSA audio control utility. |
+| `rezztz` | Show the current timezone and clock. |
+| `rezztz list <Region>` | List timezones in a region. |
+| `rezztz set <Region/City>` | Set and persist the timezone. |
+
+## Package management (Alpine apk)
+
+RezzOS uses Alpine's `apk` directly; there is no separate `pkg` command. Repository configuration is in `/etc/apk/repositories`.
+
+| Command | Description |
+|---------|-------------|
+| `apk update` | Refresh package indexes from Alpine repositories. |
+| `apk search <query>` | Search for available packages. |
+| `apk add <package>` | Install a package and its dependencies. |
+| `apk info` | List installed packages. |
+| `apk info <package>` | Show package information. |
+| `apk del <package>` | Remove an installed package. |
+
+Packages installed in a live session live in the RAM root filesystem and are not restored after reboot. On an installed system, packages are installed normally on the target root filesystem.
+
+## Desktop and power management
+
+| Command | Description |
+|---------|-------------|
+| `rterm` | Minimal X11 terminal (also available as `xterm`). |
+| `poweroff` / `halt` | Shut down the system cleanly. |
+| `reboot` | Reboot the system cleanly. |
+| `suspend` | Suspend the system. |
+| `hibernate` | Hibernate the system (requires swap). |
+| `shutdown [-h \| -r \| -s \| -z] [time]` | Multi-purpose shutdown utility. |
+| `scrot` | Screenshot utility, bound to `Print Screen` and `Alt+Print Screen`. |
+
+The JWM desktop opens a right-click application menu with Wi-Fi, Control Center, Install RezzOS, and Terminal. `Super + D` opens `dmenu_run` and `Ctrl + Alt + T` opens `rterm`.
+
+## Font and display
+
+| Command | Description |
+|---------|-------------|
+| `font list` | List available built-in kernel console fonts. |
+| `font set <name>` | Change the console font (for example, `font set SUN12x22` or `font set TER16x32`). |
+| `font current` | Show the currently active console font. |

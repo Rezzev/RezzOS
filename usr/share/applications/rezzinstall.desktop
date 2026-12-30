@@ -1,6 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Installer-RezzOS
-Exec=/usr/bin/rezzinstall
+Name=Install RezzOS
+Comment=Install RezzOS onto a disk or SSD
+Exec=/usr/bin/rterm -e sudo -n /usr/bin/rezzinstall
 Terminal=false
-Categories=Utility;
+Categories=System;Utility;

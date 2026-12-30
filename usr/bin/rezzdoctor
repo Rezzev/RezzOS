@@ -123,7 +123,7 @@ if pidof runsvdir >/dev/null 2>&1; then
         done
         if [ -n "$MISSING" ]; then
             warn "enabled now but not at the next boot:$MISSING" \
-                 "These have no marker in /mnt/disk/services. Re-run 'systemctl enable <name>' to make them stick."
+                 "These have no marker in /mnt/disk/services. Re-run 'rsv enable <name>' to make them stick."
         else
             ok "enabled services will come back after a reboot"
         fi
@@ -152,7 +152,7 @@ for i in /sys/class/net/*; do
     fi
 done
 [ "$IFACE_UP" -eq 0 ] && warn "no network interface besides loopback" \
-    "The kernel may have no driver for this card. See docs/drivers.md."
+    "The kernel may have no driver for this card. Try 'rezzhw network' or check 'dmesg' for firmware errors."
 
 if [ -n "$(ip route 2>/dev/null | grep '^default')" ] || \
    [ -n "$(route -n 2>/dev/null | awk '$1 == "0.0.0.0" { print }')" ]; then
@@ -166,7 +166,7 @@ if grep -q '^nameserver' /etc/resolv.conf 2>/dev/null; then
     ok "resolver configured: $NS"
 else
     warn "no nameserver in /etc/resolv.conf" \
-         "Names will not resolve, so 'pkg update' cannot work."
+         "Names will not resolve, so 'apk update' cannot work."
 fi
 
 # ------------------------------------------------------------------ memory
@@ -227,7 +227,7 @@ fi
 # Counted separately. Testing the global FAIL here would hide a healthy set of
 # tools behind an unrelated failure earlier in the run.
 MISSING_TOOLS=0
-for t in pkg rsv systemctl font swap rezzconfig; do
+for t in apk rsv systemctl font swap rezzconfig; do
     if [ ! -x "/usr/bin/$t" ]; then
         bad "/usr/bin/$t is missing or not executable"
         MISSING_TOOLS=$((MISSING_TOOLS + 1))
@@ -249,10 +249,10 @@ if [ -x /usr/bin/setconsolefont ]; then
     fi
 fi
 
-if [ -f /var/cache/pkg/APKINDEX_main ]; then
+if ls /var/cache/apk/APKINDEX* >/dev/null 2>&1; then
     ok "package indexes are present"
 else
-    warn "no package index cached" "Run 'pkg update' before installing anything."
+    warn "no package index cached" "Run 'apk update' before installing anything."
 fi
 
 # --------------------------------------------------------------------- result

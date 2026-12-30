@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Wi-Fi
+Comment=Connect to Wi-Fi networks with rezzwifi
+Exec=/usr/bin/rterm -e /usr/bin/rezzwifi menu
+Terminal=false
+Categories=Network;Utility;
