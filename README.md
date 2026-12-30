@@ -21,7 +21,7 @@ The project is under active development. Some features may change or contain bug
 
 - **Small base system** — BusyBox 1.36.1 userland, musl 1.2.5, Bash 5.2, and runit service supervision.
 - **Custom Linux kernel** — Linux 6.6.40 with a RezzOS configuration (`kernel.config`).
-- **Lightweight X11 desktop** — JWM window manager, Xorg, and the custom `rcomp` compositing manager with wallpaper support, shadows, and window opacity.
+- **Lightweight X11 desktop** — JWM window manager and Xorg with native wallpaper support. The optional `rcomp` compositing manager is provided as source.
 - **RezzOS terminal** — `rterm`, a minimal X11 terminal written for the project.
 - **Standalone installer** — `rezzinstall` installs RezzOS to a disk/SSD without requiring GTK.
 - **GTK3 control center** — graphical system configuration with `rezzconfig`.
@@ -58,7 +58,7 @@ Expected files:
 | Bash | 5.2 |
 | runit | 2.1.2 |
 | Alpine repositories | v3.20 `main` and `community` |
-| Desktop | Xorg + JWM + `rcomp` |
+| Desktop | Xorg + JWM (optional `rcomp`) |
 
 > Component versions are defined in [`build.sh`](build.sh). Update them there if you want to build with a different base.
 
@@ -127,9 +127,8 @@ The desktop is intentionally minimal:
 
 - JWM is the window manager and reads its configuration from [`etc/system.jwmrc`](etc/system.jwmrc).
 - Window title bars are hidden for all applications.
-- Wallpaper is rendered by JWM natively; `rcomp` preserves the root wallpaper while compositing windows.
-- `rcomp` provides window shadows, fade effects, opacity handling, and damage-driven repainting.
-- The session starts through [`etc/X11/xinit/xinitrc`](etc/X11/xinit/xinitrc): D-Bus, keyboard layout, `rcomp`, then JWM.
+- Wallpaper is rendered by JWM natively.
+- The session starts through [`etc/X11/xinit/xinitrc`](etc/X11/xinit/xinitrc): D-Bus, keyboard layout, then JWM.
 - Vim is the default editor (`EDITOR`/`VISUAL` in `/etc/profile`) with a RezzOS configuration in [`etc/vim/vimrc`](etc/vim/vimrc). Nano, Vi/neatvi, and tmux are also available.
 
 ### Key bindings
@@ -147,6 +146,29 @@ The desktop is intentionally minimal:
 | `Alt + Print Screen` | Save a selected-area screenshot |
 
 Additional JWM bindings and mouse actions are defined in [`etc/system.jwmrc`](etc/system.jwmrc).
+
+### Optional compositing (`rcomp`)
+
+`rcomp` is **not built or started by default**. Its source is included in [`src/rcomp.c`](src/rcomp.c) for users who want window shadows, fade effects, opacity handling, and damage-driven repainting.
+
+To enable it, install the development packages and compile it manually:
+
+```bash
+apk add build-base libx11-dev libxcomposite-dev libxdamage-dev libxfixes-dev libxrender-dev
+gcc -O2 -Wall -Wextra src/rcomp.c \
+  -lX11 -lXcomposite -lXdamage -lXfixes -lXrender -lm \
+  -o /usr/bin/rcomp
+```
+
+Then add this block to `/etc/X11/xinit/xinitrc` (or `~/.xinitrc`) right before the `exec jwm` line:
+
+```sh
+if command -v rcomp >/dev/null 2>&1; then
+    rcomp &
+fi
+```
+
+`rcomp` preserves the JWM root wallpaper while compositing windows. Run `rcomp --dump-config` to see its default configuration.
 
 ## Included tools
 
@@ -190,7 +212,6 @@ RezzOS ships a set of custom utilities in `usr/bin` and `usr/sbin`:
 | Command | Description |
 | --- | --- |
 | `rterm` | Minimal X11 terminal (also accessible as `xterm`) |
-| `rcomp` | X11 compositing manager |
 | `poweroff` / `halt` / `reboot` | Clean power management commands |
 | `shutdown` | Multi-purpose shutdown utility |
 | `suspend` / `hibernate` | Suspend and hibernate helpers |
@@ -258,8 +279,7 @@ apk add bash build-base ca-certificates coreutils findutils \
   wget tar gzip bzip2 xz file gawk diffutils \
   flex bison perl bc linux-headers openssl-dev elfutils-dev \
   grub grub-bios grub-efi xorriso mtools \
-  gtk+3.0-dev libx11-dev libxft-dev libxcomposite-dev \
-  libxdamage-dev libxfixes-dev libxrender-dev \
+  gtk+3.0-dev libx11-dev libxft-dev \
   gtksourceview-dev
 ```
 
@@ -293,7 +313,7 @@ The build runs these stages:
 3. Assemble the root filesystem and copy RezzOS configurations.
 4. Download and unpack Alpine packages into the rootfs.
 5. Install GUI dependencies with `apk.static`.
-6. Compile RezzOS tools (`rezzconfig`, `rezzinstall`, `rcomp`, `rterm`, `rtop`, `setconsolefont`, `swap-offset`).
+6. Compile RezzOS tools (`rezzconfig`, `rezzinstall`, `rterm`, `rtop`, `setconsolefont`, `swap-offset`).
 7. Download external utilities and configure `apk`.
 8. Pack `rootfs.cpio.gz`.
 9. Build `rezzos.iso` with GRUB if `grub-mkrescue` and `xorriso` are available.
@@ -340,7 +360,7 @@ It runs on:
 - pull requests to `main`;
 - manual `workflow_dispatch`.
 
-The manual run has an optional `rebuild_kernel` input to rebuild Linux 6.6.40 from source instead of using the prebuilt kernel. Successful builds upload:
+The `rebuild_kernel` input rebuilds Linux 6.6.40 from source and is enabled by default so builds include the current `kernel.config`; uncheck it to use the prebuilt kernel. Successful builds upload:
 
 - `rezzos.iso`
 - `rezzos.iso.sha256`

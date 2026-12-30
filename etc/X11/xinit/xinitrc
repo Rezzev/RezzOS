@@ -29,8 +29,4 @@ if command -v setxkbmap >/dev/null 2>&1; then
     fi
 fi
 
-if command -v rcomp >/dev/null 2>&1; then
-    rcomp &
-fi
-
 exec jwm -f /etc/system.jwmrc

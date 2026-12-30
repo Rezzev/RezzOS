@@ -33,7 +33,6 @@
 | `rezzhw` | Hardware diagnostics utility                                                                  |
 | `rezzbrowser` | Minimal browser for system                                                                  |
 | `rezzedit` | Code editor                                                                  |
-| `rezzabout` | Version and links                                                                  |
 | `rezzdoctor` | System diagnostic & health check                                                              |
 | `rezzwifi` | Wi-Fi manager: status, scan, connect, saved networks                                          |
 | `rezzusb` | USB/removable disk manager: list, mount, umount, eject, format, fsck                          |

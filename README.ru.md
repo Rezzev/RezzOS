@@ -21,7 +21,7 @@ RezzOS — минималистичный дистрибутив Linux, соби
 
 - **Небольшая базовая система** — окружение BusyBox 1.36.1, musl 1.2.5, Bash 5.2 и супервизор сервисов runit.
 - **Собственное ядро Linux** — Linux 6.6.40 с конфигурацией RezzOS (`kernel.config`).
-- **Лёгкий рабочий стол X11** — оконный менеджер JWM, Xorg и собственный композитор `rcomp` с поддержкой обоев, теней и прозрачности окон.
+- **Лёгкий рабочий стол X11** — оконный менеджер JWM и Xorg с нативной поддержкой обоев. Опциональный композитор `rcomp` поставляется в исходном коде.
 - **Терминал RezzOS** — `rterm`, минимальный терминал X11, написанный для проекта.
 - **Автономный установщик** — `rezzinstall` устанавливает RezzOS на диск/SSD без зависимости от GTK.
 - **Центр управления GTK3** — графическая настройка системы с помощью `rezzconfig`.
@@ -59,7 +59,7 @@ RezzOS — минималистичный дистрибутив Linux, соби
 | Bash | 5.2 |
 | runit | 2.1.2 |
 | Репозитории Alpine | v3.20 `main` и `community` |
-| Рабочий стол | Xorg + JWM + `rcomp` |
+| Рабочий стол | Xorg + JWM (опционально `rcomp`) |
 
 > Версии компонентов задаются в [`build.sh`](build.sh). Изменяйте их там, если хотите собрать систему с другой базой.
 
@@ -128,9 +128,8 @@ qemu-system-x86_64 -m 4G -smp 4 \
 
 - JWM — оконный менеджер, читающий конфигурацию из [`etc/system.jwmrc`](etc/system.jwmrc).
 - Заголовки окон скрыты для всех приложений.
-- Обои отрисовываются нативно средствами JWM; `rcomp` сохраняет корневые обои при композитинге окон.
-- `rcomp` обеспечивает тени окон, эффекты затухания, управление прозрачностью и перерисовку по областям повреждения.
-- Сессия запускается через [`etc/X11/xinit/xinitrc`](etc/X11/xinit/xinitrc): D-Bus, раскладка клавиатуры, `rcomp`, затем JWM.
+- Обои отрисовываются нативно средствами JWM.
+- Сессия запускается через [`etc/X11/xinit/xinitrc`](etc/X11/xinit/xinitrc): D-Bus, раскладка клавиатуры, затем JWM.
 - Редактор по умолчанию — Vim (`EDITOR`/`VISUAL` в `/etc/profile`) с конфигурацией RezzOS в [`etc/vim/vimrc`](etc/vim/vimrc). Также доступны Nano, Vi/neatvi и tmux.
 
 ### Горячие клавиши
@@ -148,6 +147,29 @@ qemu-system-x86_64 -m 4G -smp 4 \
 | `Alt + Print Screen` | Сохранить снимок выделенной области |
 
 Дополнительные привязки JWM и действия мыши заданы в [`etc/system.jwmrc`](etc/system.jwmrc).
+
+### Опциональный композитинг (`rcomp`)
+
+`rcomp` **не собирается и не запускается по умолчанию**. Его исходный код находится в [`src/rcomp.c`](src/rcomp.c) для тех, кому нужны тени окон, эффекты затухания, управление прозрачностью и перерисовка по областям повреждения.
+
+Чтобы включить его, установите пакеты разработчика и соберите вручную:
+
+```bash
+apk add build-base libx11-dev libxcomposite-dev libxdamage-dev libxfixes-dev libxrender-dev
+gcc -O2 -Wall -Wextra src/rcomp.c \
+  -lX11 -lXcomposite -lXdamage -lXfixes -lXrender -lm \
+  -o /usr/bin/rcomp
+```
+
+Затем добавьте этот блок в `/etc/X11/xinit/xinitrc` (или `~/.xinitrc`) прямо перед строкой `exec jwm`:
+
+```sh
+if command -v rcomp >/dev/null 2>&1; then
+    rcomp &
+fi
+```
+
+`rcomp` сохраняет корневые обои JWM при композитинге окон. Команда `rcomp --dump-config` выводит конфигурацию по умолчанию.
 
 ## Встроенные инструменты
 
@@ -191,7 +213,6 @@ RezzOS поставляется с набором собственных ути�
 | Команда | Описание |
 | --- | --- |
 | `rterm` | Минимальный терминал X11 (также доступен как `xterm`) |
-| `rcomp` | Композитор X11 |
 | `poweroff` / `halt` / `reboot` | Команды корректного управления питанием |
 | `shutdown` | Универсальная утилита выключения |
 | `suspend` / `hibernate` | Помощники для сна и гибернации |
@@ -259,8 +280,7 @@ apk add bash build-base ca-certificates coreutils findutils \
   wget tar gzip bzip2 xz file gawk diffutils \
   flex bison perl bc linux-headers openssl-dev elfutils-dev \
   grub grub-bios grub-efi xorriso mtools \
-  gtk+3.0-dev libx11-dev libxft-dev libxcomposite-dev \
-  libxdamage-dev libxfixes-dev libxrender-dev \
+  gtk+3.0-dev libx11-dev libxft-dev \
   gtksourceview-dev
 ```
 
@@ -294,7 +314,7 @@ Download RezzOS kernel? (y/n):
 3. Сборка корневой файловой системы и копирование конфигурации RezzOS.
 4. Загрузка и распаковка пакетов Alpine в rootfs.
 5. Установка GUI-зависимостей через `apk.static`.
-6. Компиляция инструментов RezzOS (`rezzconfig`, `rezzinstall`, `rcomp`, `rterm`, `rtop`, `setconsolefont`, `swap-offset`).
+6. Компиляция инструментов RezzOS (`rezzconfig`, `rezzinstall`, `rterm`, `rtop`, `setconsolefont`, `swap-offset`).
 7. Загрузка внешних утилит и настройка `apk`.
 8. Упаковка `rootfs.cpio.gz`.
 9. Сборка `rezzos.iso` с помощью GRUB, если доступны `grub-mkrescue` и `xorriso`.
@@ -341,7 +361,7 @@ Workflow в [`.github/workflows/build-iso.yml`](.github/workflows/build-iso.yml)
 - pull request в `main`;
 - ручном `workflow_dispatch`.
 
-При ручном запуске доступен необязательный параметр `rebuild_kernel`, который пересобирает Linux 6.6.40 из исходников вместо использования готового ядра. Успешная сборка загружает:
+Параметр `rebuild_kernel` пересобирает Linux 6.6.40 из исходников и включён по умолчанию, чтобы сборка использовала актуальный `kernel.config`; снимите его, чтобы взять готовое ядро. Успешная сборка загружает:
 
 - `rezzos.iso`
 - `rezzos.iso.sha256`

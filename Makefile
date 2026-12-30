@@ -9,7 +9,7 @@ X11_EXISTS := $(shell $(PKG_CONFIG) --exists x11 xft 2>/dev/null && echo 1 || ec
 
 STATIC_BINS = $(BINDIR)/setconsolefont $(BINDIR)/swap-offset $(BINDIR)/rtop
 INSTALLER_BINS = $(BINDIR)/rezzinstall
-GTK_BINS = $(BINDIR)/rezzconfig $(BINDIR)/rcomp $(BINDIR)/rezzabout
+GTK_BINS = $(BINDIR)/rezzconfig
 X11_BINS = $(BINDIR)/rterm
 
 .PHONY: all static-tools installer-tools gtk-tools x11-tools install build run clean
@@ -47,10 +47,6 @@ $(BINDIR)/rezzconfig: src/rezzconfig.c | $(BINDIR)
 	$(CC) $(CFLAGS) $< $(shell $(PKG_CONFIG) --cflags --libs gtk+-3.0) -o $@
 	chmod +x $@
 
-$(BINDIR)/rcomp: src/rcomp.c | $(BINDIR)
-	$(CC) $(CFLAGS) $< $(shell $(PKG_CONFIG) --cflags --libs gtk+-3.0) -lX11 -lXcomposite -lXdamage -lXfixes -lXrender -lm -o $@
-	chmod +x $@
-
 $(BINDIR)/rezzinstall: src/rezzinstall.c | $(BINDIR)
 	$(CC) $(CFLAGS) $< -o $@
 	chmod +x $@
@@ -63,13 +59,8 @@ $(BINDIR)/rterm: src/rterm.c | $(BINDIR)
 	$(CC) $(CFLAGS) -s $< $(shell $(PKG_CONFIG) --cflags --libs x11 xft) -o $@
 	chmod +x $@
 
-$(BINDIR)/rezzabout: src/rezzabout.c | $(BINDIR)
-	$(CC) $(CFLAGS) $< $(shell $(PKG_CONFIG) --cflags --libs gtk+-3.0) -o $@
-	chmod +x $@
-
 install: all
 	@if [ -f "$(BINDIR)/rezzinstall" ]; then ln -sf rezzinstall "$(BINDIR)/installer"; fi
-	@if [ -f "$(BINDIR)/rezzabout" ]; then ln -sf rezzabout "$(BINDIR)/about"; fi
 
 build:
 	./build.sh

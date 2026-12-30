@@ -208,7 +208,9 @@ MAIN_PACKAGES="ca-certificates-20261020-r0.apk libeconf-0.6.3-r0.apk zstd-libs-1
 COMM_GUI="mtdev-1.1.6-r3.apk libinput-libs-1.25.0-r0.apk xorg-server-common-21.1.14-r0.apk xrdb-1.2.2-r0.apk jwm-2.4.3-r0.apk libevdev-1.13.1-r0.apk setxkbmap-1.3.4-r0.apk xinit-1.4.2-r1.apk libxcvt-0.1.2-r0.apk xmodmap-1.0.11-r1.apk xorg-server-21.1.14-r0.apk xf86-video-fbdev-0.5.0-r6.apk xf86-video-vesa-2.6.0-r4.apk librsvg-2.58.5-r0.apk xauth-1.1.3-r0.apk xf86-input-libinput-1.4.0-r1.apk libxfont2-2.0.6-r4.apk"
 COMMUNITY_PACKAGES="runit-2.1.2-r7.apk neatvi-15-r0.apk sudo-1.9.15_p5-r0.apk iwd-2.17-r0.apk exfatprogs-1.2.2-r0.apk "
 EDGE_COMMUNITY_PACKAGES="gtksourceview-3.24.11-r5.apk"
-FIRMWARE_PACKAGES="linux-firmware-ath10k-20240811-r0.apk linux-firmware-rtlwifi-20240811-r0.apk"
+# Wi-Fi firmware matching the drivers enabled in kernel.config. Keep this
+# list selective: the full linux-firmware tree would greatly bloat the ISO.
+FIRMWARE_PACKAGES="linux-firmware-ath10k-20240811-r0.apk linux-firmware-ath11k-20240811-r0.apk linux-firmware-ath12k-20240811-r0.apk linux-firmware-ath9k_htc-20240811-r0.apk linux-firmware-brcm-20240811-r0.apk linux-firmware-cypress-20240811-r0.apk linux-firmware-mediatek-20240811-r0.apk linux-firmware-rtlwifi-20240811-r0.apk linux-firmware-rtw88-20240811-r0.apk linux-firmware-rtw89-20240811-r0.apk wireless-regdb-2024.05.08-r0.apk"
 
 fetch_missing_apk() {
     local base="$1" pkg="$2"
@@ -300,7 +302,9 @@ if [ -s /tmp/p/iwl-drop ]; then
     xargs rm -f < /tmp/p/iwl-drop
     echo "Firmware diet: dropped $(wc -l < /tmp/p/iwl-drop) old iwlwifi revisions"
 fi
-rm -rf "$ROOTFS_DIR/lib/firmware/ath10k/WCN3990/hw1.0/qcm2290"
+# WCN3990 is a mobile SNOC chip; CONFIG_ATH10K_SNOC is not enabled and
+# ath10k_pci never loads these files. Drop them to save several MB.
+rm -rf "$ROOTFS_DIR/lib/firmware/ath10k/WCN3990"
 
 step "Installing GUI apps and dependencies using apk.static"
 if [ ! -s "$CACHE_DIR/apk-tools-static.apk" ]; then
@@ -387,19 +391,8 @@ if [ -f "$REPO_DIR/src/rezzconfig.c" ]; then
     fi
 fi
 
-if [ -f "$REPO_DIR/src/rcomp.c" ]; then
-    if pkg-config --exists gtk+-3.0 2>/dev/null; then
-        log "Compiling rcomp"
-        gcc -O2 -Wall -Wextra "$REPO_DIR/src/rcomp.c" \
-            $(pkg-config --cflags --libs gtk+-3.0) \
-            -lX11 -lXcomposite -lXdamage -lXfixes -lXrender -lm \
-            -o "$ROOTFS_DIR/usr/bin/rcomp"
-        chmod +x "$ROOTFS_DIR/usr/bin/rcomp"
-    else
-        echo "Skipping Rcomp" >&2
-    fi
-fi
-
+# rcomp is an optional compositing manager and is not built or enabled by
+# default. Users can compile src/rcomp.c manually if they want it.
 
 # Standalone command-line installer: no GTK or X11 dependencies.
 if [ -f "$REPO_DIR/src/rezzinstall.c" ]; then
@@ -408,17 +401,6 @@ if [ -f "$REPO_DIR/src/rezzinstall.c" ]; then
         -o "$ROOTFS_DIR/usr/bin/rezzinstall"
     chmod +x "$ROOTFS_DIR/usr/bin/rezzinstall"
     ln -sf rezzinstall "$ROOTFS_DIR/usr/bin/installer" 2>/dev/null || true
-fi
-
-if [ -f "$REPO_DIR/src/rezzabout.c" ]; then
-    if pkg-config --exists gtk+-3.0 2>/dev/null; then
-        log "Compiling rezzabout"
-        gcc -O2 -Wall -Wextra "$REPO_DIR/src/rezzabout.c" \
-            $(pkg-config --cflags --libs gtk+-3.0) \
-            -o "$ROOTFS_DIR/usr/bin/rezzabout"
-        chmod +x "$ROOTFS_DIR/usr/bin/rezzabout"
-        ln -sf rezzabout "$ROOTFS_DIR/usr/bin/about" 2>/dev/null || true
-    fi
 fi
 
 if [ -f "$REPO_DIR/src/rtop.c" ]; then
