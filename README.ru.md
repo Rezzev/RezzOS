@@ -2,7 +2,7 @@
 
 [English](README.md) | **Русский**
 
-<img width="640" height="380" alt="Рабочий стол RezzOS" src="https://github.com/user-attachments/assets/8b01fbb6-60cd-436a-a3d8-a16b4e6892fd" />
+<img width="620" height="380" alt="RezzOS desktop preview" src="docs/screenshots/main.png" />
 
 RezzOS — минималистичный дистрибутив Linux, собираемый из исходников на основе ядра Linux, BusyBox, musl libc, runit и компактного рабочего стола X11. Проект стремится оставаться небольшим, прозрачным и понятным, при этом предоставляя практичный рабочий стол и собственные системные утилиты RezzOS.
 
