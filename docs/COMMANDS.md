@@ -81,7 +81,7 @@ Packages installed in a live session live in the RAM root filesystem and are not
 | `shutdown [-h \| -r \| -s \| -z] [time]` | Multi-purpose shutdown utility. |
 | `scrot` | Screenshot utility, bound to `Print Screen` and `Alt+Print Screen`. |
 
-The JWM desktop opens a right-click application menu with Wi-Fi, Control Center, Install RezzOS, and Terminal. `Super + D` opens `dmenu_run` and `Ctrl + Alt + T` opens `rterm`.
+The JWM desktop opens a right-click application menu with Control Center, Install RezzOS, Terminal, Text Editor, Image Viewer, and Process Monitor. `Super + D` opens `dmenu_run` and `Ctrl + Alt + T` opens `rterm`.
 
 ## Font and display
 

@@ -79,12 +79,13 @@ jobs:
           file rezzos.iso
           sha256sum rezzos.iso | tee rezzos.iso.sha256
 
-      - name: Upload ISO artifact
+      - name: Upload ISO and kernel artifact
         uses: actions/upload-artifact@v4
         with:
           name: rezzos-iso
           path: |
             rezzos.iso
             rezzos.iso.sha256
+            bzImage
           if-no-files-found: error
           retention-days: 30

@@ -123,14 +123,14 @@ The desktop is intentionally minimal:
 - Window title bars are hidden for all applications.
 - Wallpaper is rendered by JWM natively.
 - The session starts through [`etc/X11/xinit/xinitrc`](etc/X11/xinit/xinitrc): D-Bus, keyboard layout, then JWM.
-- Right-clicking the desktop opens an application menu with **Wi-Fi**, **Control Center**, **Install RezzOS**, and **Terminal**.
+- Right-clicking the desktop opens an application menu with **Control Center**, **Install RezzOS**, **Terminal**, **Text Editor**, **Image Viewer**, and **Process Monitor**.
 - Vim is the default editor (`EDITOR`/`VISUAL` in `/etc/profile`) with a RezzOS configuration in [`etc/vim/vimrc`](etc/vim/vimrc). Nano, Vi/neatvi, and tmux are also available.
 
 ### Key bindings
 
 | Shortcut | Action |
 | --- | --- |
-| Right-click desktop | Open application menu (Wi-Fi, Control Center, Install RezzOS, Terminal) |
+| Right-click desktop | Open application menu (Control Center, Install RezzOS, Terminal, Text Editor, Image Viewer, Process Monitor) |
 | `Super + D` | Open application launcher (`dmenu_run`) |
 | `Ctrl + Alt + T` | Open `rterm` terminal |
 | `Super + Q` / `Alt + F4` | Close the focused window |

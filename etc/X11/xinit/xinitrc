@@ -1,5 +1,6 @@
 #!/bin/sh
 export DISPLAY="${DISPLAY:-:0}"
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # Ensure dbus machine-id exists (needed for GTK apps)
 mkdir -p /var/lib/dbus 2>/dev/null || true

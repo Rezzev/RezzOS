@@ -5,6 +5,7 @@ case $- in
 esac
 
 export TERM="${TERM:-linux}"
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export INPUTRC=/etc/inputrc
 export HISTFILE=/root/.bash_history
 export HISTSIZE=10000

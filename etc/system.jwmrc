@@ -66,11 +66,13 @@
 
     <!-- Right-click desktop application menu -->
     <RootMenu onroot="3" height="28">
-        <Program label="Wi-Fi">rterm -e /usr/bin/rezzwifi menu</Program>
         <Program label="Control Center">rezzconfig</Program>
         <Program label="Install RezzOS">rterm -e sudo -n /usr/bin/rezzinstall</Program>
         <Separator/>
         <Program label="Terminal">rterm</Program>
+        <Program label="Text Editor">rterm -e vim</Program>
+        <Program label="Image Viewer">rezzview</Program>
+        <Program label="Process Monitor">rterm -e rtop</Program>
     </RootMenu>
 
     <!-- Virtual Desktops -->

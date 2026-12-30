@@ -9,7 +9,10 @@ if [ -n "$GUI_USER" ]; then
     export HOME="${GUI_HOME:-/home/$GUI_USER}"
     export USER="$GUI_USER"
     cd "$HOME" || cd /
-    exec su - "$GUI_USER" -c startx
+    # BusyBox su resets PATH to /bin:/usr/bin for non-root users, which hides
+    # ip/ifconfig/route in /sbin from rterm, JWM and rezzconfig.
+    exec su - "$GUI_USER" -c \
+        'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; exec startx'
 fi
 
 export HOME=/root

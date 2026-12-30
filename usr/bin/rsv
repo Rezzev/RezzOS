@@ -4,6 +4,20 @@ SV_DIR="${SERVICE_DIR:-/etc/runit/runsvdir/default}"
 ALL_SV_DIR="${ALL_SERVICE_DIR:-/etc/sv}"
 DISK_SV_DIR="/mnt/disk/services"
 
+# supervise directories are root-only, and enable/disable rewrites service
+# symlinks. Re-exec through passwordless sudo so the same commands work from
+# the desktop session and terminal instead of reporting every service as
+# "[ error ]" or failing with EACCES.
+if [ "$(id -u)" -ne 0 ]; then
+    if command -v sudo >/dev/null 2>&1; then
+        SELF=/usr/bin/rsv
+        [ -x "$SELF" ] || SELF=$0
+        exec sudo -n "$SELF" "$@"
+    fi
+    echo "Error: rsv must be run as root." >&2
+    exit 1
+fi
+
 # init rebuilds the symlinks in SV_DIR from DISK_SV_DIR on every boot, so that
 # directory is what actually decides which services autostart. Only touch it
 # when the persistent disk is really mounted: init runs mkdir -p /mnt/disk
