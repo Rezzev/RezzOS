@@ -2,7 +2,7 @@
 
 **English** | [Русский](README.ru.md)
 
-<img width="640" height="380" alt="RezzOS desktop preview" src="https://github.com/user-attachments/assets/8b01fbb6-60cd-436a-a3d8-a16b4e6892fd" />
+<img width="640" height="380" alt="RezzOS desktop preview" src="docs/screenshots/main.png" />
 
 RezzOS is a minimalist, source-buildable Linux distribution based on the Linux kernel, BusyBox, musl libc, runit, and a compact X11 desktop. It is designed to stay small, transparent, and easy to understand, while still providing a practical desktop and a set of RezzOS-specific system utilities.
 
