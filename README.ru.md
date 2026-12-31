@@ -126,6 +126,7 @@ qemu-system-x86_64 -m 4G -smp 4 \
 - Сессия запускается через [`etc/X11/xinit/xinitrc`](etc/X11/xinit/xinitrc): D-Bus, раскладка клавиатуры, затем JWM.
 - Щелчок правой кнопкой мыши по рабочему столу открывает меню приложений: **Центр управления**, **Установить RezzOS**, **Терминал**, **Текстовый редактор**, **Просмотр изображений** и **Монитор процессов**.
 - Редактор по умолчанию — Vim (`EDITOR`/`VISUAL` в `/etc/profile`) с конфигурацией RezzOS в [`etc/vim/vimrc`](etc/vim/vimrc). Также доступны Nano, Vi/neatvi и tmux.
+- Открытая поддержка GPU: KMS-драйверы NVIDIA Nouveau, AMDGPU/старых Radeon, Intel i915, AST, QXL и VMware с соответствующими прошивками, Mesa OpenGL, драйверами Xorg modesetting/DDX, Vulkan и VA-API.
 
 ### Горячие клавиши
 
@@ -358,7 +359,7 @@ Workflow в [`.github/workflows/build-iso.yml`](.github/workflows/build-iso.yml)
 - pull request в `main`;
 - ручном `workflow_dispatch`.
 
-Сборки при push, pull request и создании тега используют `bzImage`, сохранённый последней успешной сборкой ветки `main`, вместо пересборки ядра. При ручном запуске `workflow_dispatch` происходит то же самое по умолчанию; включите `rebuild_kernel`, чтобы собрать новое ядро из текущего `kernel.config`. Успешная сборка загружает:
+Сборки при push и pull request автоматически пересобирают ядро при изменении `kernel.config`; в остальных случаях используется `bzImage`, сохранённый последней успешной сборкой ветки `main`. Сборки тегов также используют сохранённое ядро. При ручном запуске `workflow_dispatch` по умолчанию используется архив; включите `rebuild_kernel`, чтобы принудительно собрать новое ядро из текущего `kernel.config`. Успешная сборка загружает:
 
 - `rezzos.iso`
 - `rezzos.iso.sha256`

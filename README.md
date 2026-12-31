@@ -125,6 +125,7 @@ The desktop is intentionally minimal:
 - The session starts through [`etc/X11/xinit/xinitrc`](etc/X11/xinit/xinitrc): D-Bus, keyboard layout, then JWM.
 - Right-clicking the desktop opens an application menu with **Control Center**, **Install RezzOS**, **Terminal**, **Text Editor**, **Image Viewer**, and **Process Monitor**.
 - Vim is the default editor (`EDITOR`/`VISUAL` in `/etc/profile`) with a RezzOS configuration in [`etc/vim/vimrc`](etc/vim/vimrc). Nano, Vi/neatvi, and tmux are also available.
+- Open-source GPU support: KMS drivers for NVIDIA Nouveau, AMDGPU/legacy Radeon, Intel i915, AST, QXL, and VMware, with matching firmware, Mesa OpenGL, Xorg modesetting/DDX drivers, Vulkan, and VA-API.
 
 ### Key bindings
 
@@ -357,7 +358,7 @@ It runs on:
 - pull requests to `main`;
 - manual `workflow_dispatch`.
 
-Push, pull request, and tag builds reuse the `bzImage` archived by the latest successful `main` build instead of rebuilding the kernel. A manual `workflow_dispatch` run does the same by default; enable `rebuild_kernel` to build a fresh kernel from the current `kernel.config`. Successful builds upload:
+Push and pull-request builds rebuild the kernel automatically when `kernel.config` changes; otherwise they reuse the `bzImage` archived by the latest successful `main` build. Tag builds reuse the archived kernel. A manual `workflow_dispatch` run also reuses the archive by default; enable `rebuild_kernel` to force a fresh kernel build from the current `kernel.config`. Successful builds upload:
 
 - `rezzos.iso`
 - `rezzos.iso.sha256`

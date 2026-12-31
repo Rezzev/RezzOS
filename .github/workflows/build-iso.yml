@@ -31,9 +31,40 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether to rebuild kernel
+        id: kernel
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_REBUILD: ${{ inputs.rebuild_kernel }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          rebuild=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            [ "$DISPATCH_REBUILD" = "true" ] && rebuild=true
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "branch" ]; then
+            if [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              rebuild=true
+            elif ! git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+              rebuild=true
+            elif ! git diff --quiet "$PUSH_BEFORE" HEAD -- kernel.config; then
+              rebuild=true
+            fi
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! git cat-file -e "$PR_BASE^{commit}" 2>/dev/null; then
+              rebuild=true
+            elif ! git diff --quiet "$PR_BASE" HEAD -- kernel.config; then
+              rebuild=true
+            fi
+          fi
+          echo "rebuild=$rebuild" >> "$GITHUB_OUTPUT"
 
       - name: Fetch prebuilt bzImage from latest successful main run
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.rebuild_kernel }}
+        if: steps.kernel.outputs.rebuild != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -72,10 +103,10 @@ jobs:
 
       - name: Build ISO in Alpine 3.20 container
         env:
-          # Pushes, pull requests and tags reuse the bzImage archived by the
-          # latest successful main build. A manual workflow_dispatch run can
-          # request a fresh kernel build from the current kernel.config.
-          REBUILD_KERNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild_kernel == true }}
+          # Pushes/pull requests that change kernel.config and manual runs with
+          # rebuild_kernel enabled build the kernel from source. Otherwise the
+          # bzImage archived by the latest successful main build is reused.
+          REBUILD_KERNEL: ${{ steps.kernel.outputs.rebuild }}
         run: |
           if [ "$REBUILD_KERNEL" = "true" ]; then
             KERNEL_ANSWER=n

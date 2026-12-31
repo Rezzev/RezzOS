@@ -198,7 +198,11 @@ KCONF
         CONFIG_VIRTIO_PCI CONFIG_VIRTIO_BLK CONFIG_VIRTIO_NET CONFIG_DEVTMPFS \
         CONFIG_DEVTMPFS_MOUNT CONFIG_EXT4_FS CONFIG_UNIX98_PTYS \
         CONFIG_FB CONFIG_FRAMEBUFFER_CONSOLE CONFIG_DRM CONFIG_DRM_BOCHS \
-        CONFIG_DRM_VIRTIO_GPU CONFIG_HIBERNATION CONFIG_PM_SLEEP \
+        CONFIG_DRM_VIRTIO_GPU CONFIG_DRM_SIMPLEDRM CONFIG_HIBERNATION CONFIG_PM_SLEEP \
+        CONFIG_DRM_NOUVEAU CONFIG_DRM_NOUVEAU_BACKLIGHT \
+        CONFIG_DRM_AMDGPU CONFIG_DRM_AMD_DC CONFIG_DRM_AMDGPU_SI CONFIG_DRM_AMDGPU_CIK \
+        CONFIG_DRM_RADEON CONFIG_DRM_I915 CONFIG_DRM_AST CONFIG_DRM_QXL CONFIG_DRM_VMWGFX \
+        CONFIG_FW_LOADER_COMPRESS CONFIG_FW_LOADER_COMPRESS_ZSTD \
         CONFIG_CFG80211 CONFIG_MAC80211 CONFIG_RFKILL \
         CONFIG_IWLWIFI CONFIG_IWLMVM CONFIG_RTW88 CONFIG_ATH9K \
         CONFIG_ATH10K_PCI CONFIG_ATH11K_PCI CONFIG_ATH12K \
@@ -246,9 +250,9 @@ MAIN_PACKAGES="ca-certificates-20261020-r0.apk libeconf-0.6.3-r0.apk zstd-libs-1
 COMM_GUI="mtdev-1.1.6-r3.apk libinput-libs-1.25.0-r0.apk xorg-server-common-21.1.14-r0.apk xrdb-1.2.2-r0.apk jwm-2.4.3-r0.apk libevdev-1.13.1-r0.apk setxkbmap-1.3.4-r0.apk xinit-1.4.2-r1.apk libxcvt-0.1.2-r0.apk xmodmap-1.0.11-r1.apk xorg-server-21.1.14-r0.apk xf86-video-fbdev-0.5.0-r6.apk xf86-video-vesa-2.6.0-r4.apk librsvg-2.58.5-r0.apk xauth-1.1.3-r0.apk xf86-input-libinput-1.4.0-r1.apk libxfont2-2.0.6-r4.apk"
 COMMUNITY_PACKAGES="runit-2.1.2-r7.apk neatvi-15-r0.apk sudo-1.9.15_p5-r0.apk iwd-2.17-r0.apk exfatprogs-1.2.2-r0.apk "
 EDGE_COMMUNITY_PACKAGES="gtksourceview-3.24.11-r5.apk"
-# Wi-Fi firmware matching the drivers enabled in kernel.config. Keep this
-# list selective: the full linux-firmware tree would greatly bloat the ISO.
-FIRMWARE_PACKAGES="linux-firmware-ath10k-20240811-r0.apk linux-firmware-ath11k-20240811-r0.apk linux-firmware-ath12k-20240811-r0.apk linux-firmware-ath9k_htc-20240811-r0.apk linux-firmware-brcm-20240811-r0.apk linux-firmware-cypress-20240811-r0.apk linux-firmware-mediatek-20240811-r0.apk linux-firmware-rtlwifi-20240811-r0.apk linux-firmware-rtw88-20240811-r0.apk linux-firmware-rtw89-20240811-r0.apk wireless-regdb-2024.05.08-r0.apk"
+# Wi-Fi and GPU firmware matching the drivers enabled in kernel.config. Keep
+# this list selective: the full linux-firmware tree would greatly bloat the ISO.
+FIRMWARE_PACKAGES="linux-firmware-ath10k-20240811-r0.apk linux-firmware-ath11k-20240811-r0.apk linux-firmware-ath12k-20240811-r0.apk linux-firmware-ath9k_htc-20240811-r0.apk linux-firmware-brcm-20240811-r0.apk linux-firmware-cypress-20240811-r0.apk linux-firmware-mediatek-20240811-r0.apk linux-firmware-rtlwifi-20240811-r0.apk linux-firmware-rtw88-20240811-r0.apk linux-firmware-rtw89-20240811-r0.apk wireless-regdb-2024.05.08-r0.apk linux-firmware-nvidia-20240811-r0.apk linux-firmware-amdgpu-20240811-r0.apk linux-firmware-radeon-20240811-r0.apk linux-firmware-i915-20240811-r0.apk"
 
 fetch_missing_apk() {
     local base="$1" pkg="$2"
@@ -371,7 +375,10 @@ if [ -f "$APK_STATIC" ]; then
     fakeroot "$APK_STATIC" --root "$ROOTFS_DIR" -X http://dl-cdn.alpinelinux.org/alpine/v3.20/main -X http://dl-cdn.alpinelinux.org/alpine/v3.20/community --allow-untrusted update
 
     # 3. Устанавливаем нужные пакеты (флаг --initdb здесь уже не нужен, база создана)
-    fakeroot "$APK_STATIC" --root "$ROOTFS_DIR" -X http://dl-cdn.alpinelinux.org/alpine/v3.20/main -X http://dl-cdn.alpinelinux.org/alpine/v3.20/community --allow-untrusted --no-scripts add scrot vim dmenu zenity menu-cache gvfs mesa-dri-gallium gtk+3.0 gcc
+    fakeroot "$APK_STATIC" --root "$ROOTFS_DIR" -X http://dl-cdn.alpinelinux.org/alpine/v3.20/main -X http://dl-cdn.alpinelinux.org/alpine/v3.20/community --allow-untrusted --no-scripts add scrot vim dmenu zenity menu-cache gvfs mesa-dri-gallium gtk+3.0 gcc \
+        xf86-video-nouveau xf86-video-amdgpu xf86-video-ati xf86-video-intel \
+        vulkan-loader mesa-vulkan-intel mesa-vulkan-ati mesa-vulkan-swrast \
+        mesa-va-gallium libva intel-media-driver libva-intel-driver mesa-utils
 fi
 
 # Restore custom busybox and remove conflicting Alpine busybox symlinks for runit
