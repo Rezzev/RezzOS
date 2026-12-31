@@ -238,6 +238,14 @@ else
     fi
 fi
 
+# dhcpcd only handles wl* here, but its stock resolver hook still blanks
+# /etc/resolv.conf when a wireless interface has no lease. Save the wired
+# resolver so 99-rezz-dns can fall back to it on disconnect.
+mkdir -p /run/rezz
+if grep -q '^nameserver' /etc/resolv.conf 2>/dev/null; then
+    cp -f /etc/resolv.conf /run/rezz/resolv.wired 2>/dev/null || true
+fi
+
 # Everything from here to the GTK caches runs on live systems only: an
 # installed system already has all of this in its real /etc and /home.
 if [ "$MODE" = live ]; then

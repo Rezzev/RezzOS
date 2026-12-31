@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       rebuild_kernel:
-        description: "Собрать ядро Linux 6.6.40 из исходников (по умолчанию; снимите флажок для готового bzImage)"
+        description: "Собрать ядро Linux 6.6.40 из исходников (по умолчанию используется готовый bzImage из последней успешной сборки)"
         required: false
-        default: true
+        default: false
         type: boolean
   push:
     branches: [main]
@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: build-iso-${{ github.ref }}
@@ -31,18 +32,57 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Fetch prebuilt bzImage from latest successful main run
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.rebuild_kernel }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifact_id=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts?name=rezzos-iso&per_page=100" \
+            | python3 -c '
+          import json, os, sys
+
+          data = json.load(sys.stdin)
+          current = int(os.environ["GITHUB_RUN_ID"])
+          artifacts = sorted(
+              data.get("artifacts", []),
+              key=lambda a: a.get("created_at", ""),
+              reverse=True,
+          )
+          for artifact in artifacts:
+              run = artifact.get("workflow_run") or {}
+              if artifact.get("expired") or artifact.get("name") != "rezzos-iso":
+                  continue
+              if run.get("id") == current or run.get("head_branch") != "main":
+                  continue
+              print(artifact["id"])
+              break
+          ')
+          test -n "$artifact_id"
+          curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" \
+            -o /tmp/rezzos-kernel-artifact.zip
+          unzip -j /tmp/rezzos-kernel-artifact.zip bzImage -d .
+          test -s bzImage
+          ls -lh bzImage
+
       - name: Build ISO in Alpine 3.20 container
         env:
-          # Push/pull-request/tag builds must use the current kernel.config, so
-          # they always rebuild the kernel. Only a manual workflow_dispatch run
-          # may opt into the prebuilt bzImage by unchecking rebuild_kernel.
-          REBUILD_KERNEL: ${{ github.event_name != 'workflow_dispatch' || inputs.rebuild_kernel }}
+          # Pushes, pull requests and tags reuse the bzImage archived by the
+          # latest successful main build. A manual workflow_dispatch run can
+          # request a fresh kernel build from the current kernel.config.
+          REBUILD_KERNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild_kernel == true }}
         run: |
           if [ "$REBUILD_KERNEL" = "true" ]; then
             KERNEL_ANSWER=n
             FORCE_REBUILD_KERNEL=1
           else
-            KERNEL_ANSWER=y
+            test -s bzImage
+            KERNEL_ANSWER=n
             FORCE_REBUILD_KERNEL=0
           fi
 

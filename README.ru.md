@@ -358,10 +358,11 @@ Workflow в [`.github/workflows/build-iso.yml`](.github/workflows/build-iso.yml)
 - pull request в `main`;
 - ручном `workflow_dispatch`.
 
-Сборки при push, pull request и создании тега всегда пересобирают ядро из текущего `kernel.config`. При ручном запуске `workflow_dispatch` ядро также пересобирается по умолчанию; снимите флажок `rebuild_kernel`, чтобы использовать готовый `bzImage`. Успешная сборка загружает:
+Сборки при push, pull request и создании тега используют `bzImage`, сохранённый последней успешной сборкой ветки `main`, вместо пересборки ядра. При ручном запуске `workflow_dispatch` происходит то же самое по умолчанию; включите `rebuild_kernel`, чтобы собрать новое ядро из текущего `kernel.config`. Успешная сборка загружает:
 
 - `rezzos.iso`
 - `rezzos.iso.sha256`
+- `bzImage`
 
 в артефакт `rezzos-iso` (хранится 30 дней).
 

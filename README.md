@@ -357,10 +357,11 @@ It runs on:
 - pull requests to `main`;
 - manual `workflow_dispatch`.
 
-Push, pull request, and tag builds always rebuild the kernel from the current `kernel.config`. A manual `workflow_dispatch` run rebuilds the kernel by default; uncheck `rebuild_kernel` to use the prebuilt `bzImage` instead. Successful builds upload:
+Push, pull request, and tag builds reuse the `bzImage` archived by the latest successful `main` build instead of rebuilding the kernel. A manual `workflow_dispatch` run does the same by default; enable `rebuild_kernel` to build a fresh kernel from the current `kernel.config`. Successful builds upload:
 
 - `rezzos.iso`
 - `rezzos.iso.sha256`
+- `bzImage`
 
 as the `rezzos-iso` artifact (retained for 30 days).
 

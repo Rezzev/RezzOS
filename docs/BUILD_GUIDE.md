@@ -66,4 +66,4 @@ The pipeline performs these stages:
 
 The build outputs are `bzImage`, `rootfs.cpio.gz`, `rezzos.iso` (when the ISO toolchain is present), and `disk.qcow2` for QEMU testing.
 
-The GitHub Actions workflow in `.github/workflows/build-iso.yml` builds the full ISO in an `alpine:3.20` container. Push, pull request, and tag builds rebuild the kernel from the current `kernel.config`; a manual `workflow_dispatch` run can optionally skip the kernel rebuild and use the prebuilt `bzImage`.
+The GitHub Actions workflow in `.github/workflows/build-iso.yml` builds the full ISO in an `alpine:3.20` container. Push, pull request, and tag builds reuse the `bzImage` archived by the latest successful `main` build; a manual `workflow_dispatch` run can optionally rebuild the kernel from the current `kernel.config` by enabling `rebuild_kernel`.
